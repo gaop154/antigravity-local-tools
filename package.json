@@ -1,0 +1,12 @@
+{
+  "name": "antigravity-local-tools",
+  "version": "0.1.0",
+  "private": true,
+  "description": "独立的本地历史归档、记忆 MCP 与增量提炼工具",
+  "type": "commonjs",
+  "engines": { "node": ">=22.23.1" },
+  "scripts": {
+    "test": "node --test memory.test.cjs",
+    "check": "node --check memory.cjs && node --check archive.cjs && node --check runtime.cjs && node --check memory.test.cjs"
+  }
+}

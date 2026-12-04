@@ -1,0 +1,10 @@
+node_modules/
+data/
+config.json
+*.db
+*.db-*
+*.log
+tmp/
+dist/
+coverage/
+.idea
