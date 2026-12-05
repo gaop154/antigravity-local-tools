@@ -51,7 +51,7 @@ agy plugin validate <repo> --strict
 插件内置的三个 hook 生命周期：
 - `SessionStart`：新会话启动时，按当前仓库（支持 git worktree 归并，与 Magic Context `git:<首提交SHA>` 一致）注入预算内的有效记忆与全局用户偏好。
 - `PreInvocation`：每轮调用模型前，按最新用户消息做关键词补充召回，并按 `step_index` 去重，同一轮不重复注入。
-- `Stop`：本轮结束后，增量扫描 `transcript_full.jsonl` 已落盘的完整行并拉起独立后台 worker 提炼新记忆，不阻塞终端交互。
+- `Stop`：本轮结束后，增量扫描 `transcript_full.jsonl` 已落盘的完整行并写入 SQLite 队列（毫秒级返回、不拉起独立子进程，彻底避免 Windows Terminal 弹窗）；常驻的插件 MCP 服务在进程内异步消费待提炼队列。
 
 安装后**重启 `agy` 会话**即可全局生效。
 
@@ -69,7 +69,7 @@ agy plugin validate <repo> --strict
 
 ### 1. 自动跨会话记忆（无需手动操作）
 - 启动任意 Git 仓库的 `agy` 会话，自动加载该项目 + 全局有效记忆。
-- 结束对话后，后台 worker 自动从增量会话记录中提炼事实/规则并写入 `memory.db`（带来源 ID 追溯）。
+- 结束对话后，`Stop` hook 将增量原文入队，常驻的插件 MCP 进程在后台异步提炼事实/规则并写入 `memory.db`（带来源 ID 追溯；若提前关闭 `agy`，下次启动时自动续跑队列）。
 - 如项目中存在权威规范（如 `.trellis/spec/`、`AGENTS.md`），以项目规范为准，注入的记忆标记为参考（advisory）。
 
 ### 2. 通过 MCP 工具主动查询与维护记忆

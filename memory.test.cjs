@@ -279,3 +279,144 @@ test('setup 插件化安装、清理全局旧硬编码、删源目录后独立�
   assert.equal(resolveConfigPath(null, fakeEnv), path.resolve(fakeEnv.AGY_MEMORY_CONFIG));
   assert.equal(resolveGeminiConfigDir(null, fakeEnv), path.resolve(fakeEnv.AGY_GEMINI_CONFIG_DIR));
 });
+
+test('Stop 仅入队 pending，由常驻 MCP/drainPendingJobs 异步消费且并发新增不漏', async t => {
+  const { dir, store } = fixture(t);
+  const { hook, drainPendingJobs } = require('./runtime.cjs');
+  const http = require('node:http');
+  const transcript = path.join(dir, 'transcript_full.jsonl');
+  const mkLine = (i, text) => JSON.stringify({ step_index: i, source: 'user', type: 'message', status: 'complete', content: text }) + '\n';
+
+  // 1. Stop hook enqueues pending job without spawning any child process.
+  fs.writeFileSync(transcript, mkLine(1, '规则一：后台提炼改由 MCP 常驻消费'));
+  const project = store.resolveProject(dir);
+  const stopRes = await hook(store, {
+    hookEventName: 'Stop',
+    cwd: dir,
+    conversationId: 'conv-bg',
+    transcriptPath: transcript,
+  });
+  assert.deepEqual(stopRes.output, {});
+  const jobKey = `extract:${project}:conv-bg`;
+  assert.equal(store.job(jobKey).state, 'pending');
+  assert.equal(store.job(jobKey).cursor, 0);
+
+  // 2. While first extraction runs, simulate a concurrent Stop appending line 2.
+  const drained = await drainPendingJobs(store, {
+    extractor: async sources => {
+      fs.appendFileSync(transcript, mkLine(2, '规则二：并发新行应自动续跑'));
+      await hook(store, { hookEventName: 'Stop', cwd: dir, conversationId: 'conv-bg', transcriptPath: transcript });
+      return [{ category: 'PROJECT_RULES', content: '后台提炼改由 MCP 常驻消费', source_ids: [sources[0].id] }];
+    },
+  });
+  assert.equal(drained.length, 1);
+  assert.equal(drained[0].status, 'ok');
+  // Because line 2 arrived during extraction, job is automatically re-marked pending.
+  assert.equal(store.job(jobKey).state, 'pending');
+
+  // 3. Second drain picks up line 2 and finishes cleanly.
+  const drained2 = await drainPendingJobs(store, {
+    extractor: async sources => [{ category: 'PROJECT_RULES', content: '并发新行应自动续跑', source_ids: [sources[0].id] }],
+  });
+  assert.equal(drained2[0].status, 'ok');
+  assert.equal(store.job(jobKey).state, 'done');
+  assert.equal(store.search(project, '常驻消费').memories.length, 1);
+  assert.equal(store.search(project, '自动续跑').memories.length, 1);
+
+  // 4. End-to-end: real serveMcp process polls and extracts a pending job via HTTP model endpoint.
+  const mcpDataDir = path.join(dir, 'mcp-bg-data');
+  const mcpStore = new MemoryStore(path.join(mcpDataDir, 'memory.db'));
+  const mcpTranscript = path.join(dir, 'mcp_transcript.jsonl');
+  fs.writeFileSync(mcpTranscript, mkLine(1, '端到端验证：MCP 常驻轮询提炼'));
+  await hook(mcpStore, { hookEventName: 'Stop', cwd: dir, conversationId: 'conv-e2e', transcriptPath: mcpTranscript });
+  mcpStore.close();
+
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      const parsed = JSON.parse(body);
+      const match = String(parsed.messages?.[0]?.content || '').match(/\[source_id=(\d+)\]/);
+      const sid = match ? Number(match[1]) : 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        content: [{ type: 'text', text: JSON.stringify({ memories: [{ category: 'GENERAL', content: 'MCP 常驻轮询提炼成功', source_ids: [sid] }] }) }],
+      }));
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(() => resolve())));
+  const port = server.address().port;
+  const cfgPath = path.join(dir, 'mock-config.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({ model: { url: `http://127.0.0.1:${port}/v1/messages`, id: 'mock-model', timeoutMs: 5000 } }));
+
+  const c = client(t, ['mcp', '--data', mcpDataDir], { AGY_MEMORY_CONFIG: cfgPath });
+  try {
+    await c.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
+    let found = [];
+    for (let i = 0; i < 20; i++) {
+      const r = await c.request('tools/call', { name: 'memory_search', arguments: { project: dir, query: '轮询提炼' } });
+      found = JSON.parse(r.result.content[0].text).memories;
+      if (found.length > 0) break;
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    assert.equal(found.length, 1);
+    assert.equal(found[0].content, 'MCP 常驻轮询提炼成功');
+  } finally {
+    await c.close();
+  }
+});
+
+test('提炼错误码安全分类与面板内联告警（仅用户可见且防刷屏去重）', async t => {
+  const { dir, store } = fixture(t);
+  const { hook, runWorker, extractWithModel } = require('./runtime.cjs');
+  const transcript = path.join(dir, 'err_transcript.jsonl');
+  fs.writeFileSync(transcript, JSON.stringify({ step_index: 1, source: 'user', type: 'message', content: '测试失败告警' }) + '\n');
+  const project = store.resolveProject(dir);
+  const payload = { cwd: dir, conversationId: 'conv-err', transcriptPath: transcript };
+
+  // HTTP 404 produces whitelisted http_404 without leaking response body.
+  await assert.rejects(
+    runWorker(store, payload, project, {
+      extractor: (sources, existing) => extractWithModel(
+        sources,
+        existing,
+        { model: { url: 'http://127.0.0.1:9999/v1', id: 'bad-model', timeoutMs: 1000 } },
+        async () => ({ ok: false, status: 404 }),
+      ),
+    }),
+    /http_404/,
+  );
+  const jobKey = `extract:${project}:conv-err`;
+  assert.equal(store.job(jobKey).last_error, 'http_404');
+
+  // First PreInvocation surfaces inline user_markdown (model-invisible systemMessage === '')
+  const invoke1 = await hook(store, { ...payload, hookEventName: 'PreInvocation' });
+  const noticeStep = invoke1.output.injectSteps.find(s => s.systemMessage?.metadata?.user_markdown);
+  assert.ok(noticeStep, '应注入面板可见告警');
+  assert.equal(noticeStep.systemMessage.systemMessage, '');
+  assert.match(noticeStep.systemMessage.metadata.user_markdown, /HTTP_404/);
+
+  // Second PreInvocation for the same failure timestamp does not spam again.
+  const invoke2 = await hook(store, { ...payload, hookEventName: 'PreInvocation' });
+  const noticeStep2 = (invoke2.output.injectSteps || []).find(s => s.systemMessage?.metadata?.user_markdown);
+  assert.equal(noticeStep2, undefined);
+
+  // New failure with a later timestamp surfaces again on SessionStart.
+  await new Promise(resolve => setTimeout(resolve, 15));
+  await assert.rejects(
+    runWorker(store, payload, project, {
+      extractor: (sources, existing) => extractWithModel(
+        sources,
+        existing,
+        { model: { url: 'http://127.0.0.1:9999/v1/messages', id: 'bad-model', timeoutMs: 1000 } },
+        async () => { throw new TypeError('fetch failed'); },
+      ),
+    }),
+    /network_error/,
+  );
+  const start = await hook(store, { ...payload, hookEventName: 'SessionStart' });
+  const noticeStep3 = start.output.injectSteps.find(s => s.systemMessage?.metadata?.user_markdown);
+  assert.ok(noticeStep3);
+  assert.match(noticeStep3.systemMessage.metadata.user_markdown, /无法连接模型服务/);
+});

@@ -245,7 +245,7 @@ class MemoryStore {
         const commonDirRaw = execFileSync(
           'git',
           ['-C', raw, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
-          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 },
+          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, windowsHide: true },
         ).trim();
         if (commonDirRaw) {
           const commonNorm = normalizePathKey(commonDirRaw);
@@ -262,7 +262,7 @@ class MemoryStore {
               const revOut = execFileSync(
                 'git',
                 ['-C', raw, 'rev-list', '--max-parents=0', 'HEAD'],
-                { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 },
+                { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, windowsHide: true },
               ).trim();
               rootCommit = revOut ? revOut.split(/\r?\n/)[0].trim() : '';
             } catch {

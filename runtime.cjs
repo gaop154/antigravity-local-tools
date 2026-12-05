@@ -5,7 +5,6 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
-const { spawn } = require('node:child_process');
 const { MemoryStore, sha256 } = require('./memory.cjs');
 const { createArchive, verifyArchive, importArchive } = require('./archive.cjs');
 
@@ -181,6 +180,33 @@ function stripJsonFence(text) {
   return trimmed;
 }
 
+function taggedError(code, message) {
+  const err = new Error(message);
+  err.safeCode = code;
+  return err;
+}
+
+function classifySafeError(err) {
+  const code = typeof err?.safeCode === 'string' ? err.safeCode : '';
+  if (/^(timeout|network_error|missing_config|invalid_json|invalid_source_ids|missing_transcript|http_[1-5][0-9]{2})$/.test(code)) {
+    return code;
+  }
+  return 'extraction_failed';
+}
+
+function describeErrorCode(code) {
+  if (code === 'network_error') return '无法连接模型服务（检查本地服务是否已启动）';
+  if (code === 'timeout') return '模型请求超时';
+  if (code === 'http_401' || code === 'http_403') return `模型接口鉴权失败（${code.toUpperCase()}，检查 config.json 的 apiKey）`;
+  if (code === 'http_404') return '接口路径或模型不存在（HTTP_404，检查 config.json 的 url 与 model.id）';
+  if (/^http_/.test(code)) return `模型接口返回异常状态（${code.toUpperCase()}）`;
+  if (code === 'invalid_json') return '模型响应未包含合法 JSON';
+  if (code === 'invalid_source_ids') return '模型返回了无效的 source_ids';
+  if (code === 'missing_config') return '缺少 model.url 或 model.id 配置';
+  if (code === 'missing_transcript') return '会话记录文件不存在';
+  return `提炼失败（${code || 'extraction_failed'}）`;
+}
+
 /**
  * Pure text-only distillation call against Anthropic Messages API.
  * Never attaches tools; strips markdown JSON fences; validates returned source_ids.
@@ -188,7 +214,7 @@ function stripJsonFence(text) {
 async function extractWithModel(sources, existingMemories, config, fetcher = globalThis.fetch) {
   const modelCfg = config?.model || {};
   if (!modelCfg.url || !modelCfg.id) {
-    throw new Error('缺少提炼模型配置 model.url 或 model.id');
+    throw taggedError('missing_config', '缺少提炼模型配置 model.url 或 model.id');
   }
 
   const validSourceIdSet = new Set((sources || []).map(s => Number(s.id)));
@@ -236,12 +262,19 @@ async function extractWithModel(sources, existingMemories, config, fetcher = glo
       body: JSON.stringify(body),
       signal: controller.signal,
     });
+  } catch (err) {
+    if (err?.name === 'AbortError' || controller.signal.aborted) {
+      throw taggedError('timeout', '模型请求超时');
+    }
+    throw taggedError('network_error', '模型网络请求失败');
   } finally {
     clearTimeout(timer);
   }
 
   if (!response || !response.ok) {
-    throw new Error('模型请求失败');
+    const status = Number(response?.status);
+    const code = Number.isInteger(status) && status >= 100 && status <= 599 ? `http_${status}` : 'extraction_failed';
+    throw taggedError(code, '模型请求失败');
   }
 
   const payload = await response.json();
@@ -253,22 +286,22 @@ async function extractWithModel(sources, existingMemories, config, fetcher = glo
   try {
     parsed = JSON.parse(stripJsonFence(rawText));
   } catch {
-    throw new Error('模型响应未包含合法 JSON');
+    throw taggedError('invalid_json', '模型响应未包含合法 JSON');
   }
 
   if (!parsed || !Array.isArray(parsed.memories)) {
-    throw new Error('模型响应 JSON 缺少 memories 数组');
+    throw taggedError('invalid_json', '模型响应 JSON 缺少 memories 数组');
   }
 
   const validated = [];
   for (const item of parsed.memories) {
     if (!item || typeof item.content !== 'string' || !item.content.trim()) continue;
     if (!Array.isArray(item.source_ids) || item.source_ids.length === 0) {
-      throw new Error('提炼结果缺少来源 source_ids');
+      throw taggedError('invalid_source_ids', '提炼结果缺少来源 source_ids');
     }
     const ids = item.source_ids.map(Number);
     if (ids.some(id => !validSourceIdSet.has(id))) {
-      throw new Error('提炼结果引用了无效来源 source_ids');
+      throw taggedError('invalid_source_ids', '提炼结果引用了无效来源 source_ids');
     }
     validated.push({
       category: typeof item.category === 'string' && item.category.trim() ? item.category.trim() : 'GENERAL',
@@ -303,16 +336,22 @@ async function runWorker(store, payload, project, {
     return { skipped: 'locked', job_key: batch.job_key };
   }
 
+  if (batch.sources.length === 0) {
+    const committed = store.commitExtraction(lease, batch.cursor, []);
+    return { processed: 0, cursor: committed.cursor, memories: [] };
+  }
+
   const existingMemories = store.listActiveMemories(proj, { budgetTokens: 2000, includeGlobal: false });
   let extracted;
   try {
     extracted = extractor
       ? await extractor(batch.sources, existingMemories)
       : await extractWithModel(batch.sources, existingMemories, config || loadPrivateConfig());
-  } catch {
-    // Store sanitized error code only — never persist raw HTTP errors or secrets.
-    store.fail(lease, 'extraction_failed');
-    throw new Error('提炼失败: extraction_failed');
+  } catch (err) {
+    // Store whitelisted sanitized error code only — never persist raw HTTP errors or secrets.
+    const safeCode = classifySafeError(err);
+    store.fail(lease, safeCode);
+    throw new Error(`提炼失败: ${safeCode}`);
   }
 
   const committed = store.commitExtraction(lease, batch.cursor, extracted || []);
@@ -355,23 +394,70 @@ function formatMemoriesBlock(memories, header = 'Project Memory (advisory; proje
   return `<project-memory>\n${header}\n${lines.join('\n')}\n</project-memory>`;
 }
 
-function toHookOutput(context) {
-  if (!context) return {};
-  return {
-    injectSteps: [
-      {
-        systemMessage: {
-          systemMessage: context,
+function toHookOutput(context, userMarkdown = '') {
+  const injectSteps = [];
+  if (context) {
+    injectSteps.push({
+      systemMessage: {
+        systemMessage: context,
+      },
+    });
+  }
+  if (userMarkdown) {
+    injectSteps.push({
+      systemMessage: {
+        systemMessage: '',
+        metadata: {
+          user_markdown: userMarkdown,
         },
       },
-    ],
-  };
+    });
+  }
+  return injectSteps.length > 0 ? { injectSteps } : {};
+}
+
+/**
+ * Surface new extraction failures once per failure update as user-only inline
+ * markdown (invisible to the model) so errors never go unnoticed or spam turns.
+ */
+function consumeFailureNotice(store, project, convId) {
+  const failed = store.db.prepare(
+    `SELECT job_key, last_error, attempts, updated_at
+     FROM progress
+     WHERE kind = 'extract' AND state = 'failed'
+     ORDER BY updated_at DESC
+     LIMIT 3`,
+  ).all();
+  if (failed.length === 0) return '';
+
+  const latestTs = Number(failed[0].updated_at) || 0;
+  const noticeKey = `error_notice:${projSafe(project)}:${convId}`;
+  const prev = store.job(noticeKey);
+  if (prev && Number(prev.cursor) >= latestTs) {
+    return '';
+  }
+
+  const now = Date.now();
+  store.db.prepare(
+    `INSERT INTO progress (job_key, kind, project_id, conversation_id, cursor, input_hash, state, updated_at)
+     VALUES (?, 'error_notice', ?, ?, ?, '', 'done', ?)
+     ON CONFLICT(job_key) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at`,
+  ).run(noticeKey, project, convId, latestTs, now);
+
+  const totalFailed = store.db.prepare(
+    `SELECT count(*) AS n FROM progress WHERE kind = 'extract' AND state = 'failed'`,
+  ).get().n;
+  const details = failed
+    .map(f => `${describeErrorCode(f.last_error)}（重试 ${f.attempts} 次）`)
+    .filter((v, i, arr) => arr.indexOf(v) === i)
+    .join('；');
+  return `> **[local-memory] 后台记忆提炼失败（${totalFailed} 条）**：${details}。检查 \`~/.config/antigravity-local-tools/config.json\` 或本地模型服务状态。`;
 }
 
 /**
  * Antigravity CLI 1.5.23 hook handler (SessionStart / PreInvocation / Stop).
  */
-async function hook(store, payload, { spawnWorker = true, config = null, dataDir = null } = {}) {
+async function hook(store, payload, { config = null } = {}) {
   const cwd = payload.cwd || (Array.isArray(payload.workspacePaths) ? payload.workspacePaths[0] : null);
   if (!cwd) return { context: '', output: {} };
 
@@ -383,17 +469,19 @@ async function hook(store, payload, { spawnWorker = true, config = null, dataDir
   if (event === 'SessionStart') {
     const memories = store.listActiveMemories(project, { budgetTokens: cfg.budgetTokens || 4000 });
     const context = formatMemoriesBlock(memories);
-    return { context, output: toHookOutput(context) };
+    const notice = consumeFailureNotice(store, project, convId);
+    return { context, notice, output: toHookOutput(context, notice) };
   }
 
   if (event === 'PreInvocation') {
+    const notice = consumeFailureNotice(store, project, convId);
     const latest = readLatestCompleteUserRecord(payload.transcriptPath);
-    if (!latest) return { context: '', output: {} };
+    if (!latest) return { context: '', notice, output: toHookOutput('', notice) };
 
     const dedupeKey = `pre_invoke:${projSafe(project)}:${convId}`;
     const prev = store.job(dedupeKey);
     if (prev && Number(prev.cursor) === latest.step_index) {
-      return { context: '', output: {} };
+      return { context: '', notice, output: toHookOutput('', notice) };
     }
 
     let picked = [];
@@ -413,31 +501,85 @@ async function hook(store, payload, { spawnWorker = true, config = null, dataDir
        ON CONFLICT(job_key) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at`,
     ).run(dedupeKey, project, convId, latest.step_index, now);
 
-    return { context, output: toHookOutput(context) };
+    return { context, notice, output: toHookOutput(context, notice) };
   }
 
   if (event === 'Stop') {
-    const batch = await scanTranscript(store, payload, project);
-    if (spawnWorker && batch.cursor > batch.prev_cursor && payload.transcriptPath) {
-      const targetDataDir = dataDir || path.dirname(store.dbPath);
-      const child = spawn(
-        process.execPath,
-        [
-          __filename,
-          'worker',
-          '--data', targetDataDir,
-          '--cwd', cwd,
-          '--conversation', convId,
-          '--transcript', payload.transcriptPath,
-        ],
-        { detached: true, stdio: 'ignore', windowsHide: true },
-      );
-      child.unref();
-    }
+    await scanTranscript(store, payload, project);
     return { context: '', output: {} };
   }
 
   return { context: '', output: {} };
+}
+
+/**
+ * Drain queued extraction jobs from SQLite (pending or expired-lease running).
+ * Executed inside the long-lived MCP server process so Stop hooks never spawn
+ * detached child processes (avoiding Windows Terminal popups).
+ */
+async function drainPendingJobs(store, {
+  extractor = null,
+  config = null,
+  leaseMs = 60000,
+  owner = `mcp-${process.pid}-${crypto.randomUUID().slice(0, 6)}`,
+  limit = 4,
+  now = Date.now(),
+} = {}) {
+  const dueJobs = store.db.prepare(
+    `SELECT * FROM progress
+     WHERE kind = 'extract'
+       AND (state = 'pending' OR (state = 'running' AND lease_until IS NOT NULL AND lease_until <= ?))
+     ORDER BY updated_at ASC
+     LIMIT ?`,
+  ).all(now, Math.max(1, Number(limit) || 4));
+
+  const results = [];
+  for (const job of dueJobs) {
+    if (!store.db) break;
+    const srcRow = store.db.prepare(
+      `SELECT archive_path FROM sources
+       WHERE project_id = ? AND harness = 'antigravity' AND conversation_id = ? AND archive_path IS NOT NULL
+       ORDER BY id DESC LIMIT 1`,
+    ).get(job.project_id, job.conversation_id);
+    const transcriptPath = srcRow?.archive_path || '';
+
+    if (!transcriptPath || !fs.existsSync(transcriptPath)) {
+      const lease = store.claim(job.job_key, owner, leaseMs);
+      if (lease) {
+        store.fail(lease, 'missing_transcript');
+        results.push({ job_key: job.job_key, status: 'failed', error: 'missing_transcript' });
+      }
+      continue;
+    }
+
+    try {
+      const res = await runWorker(
+        store,
+        { conversationId: job.conversation_id, transcriptPath },
+        job.project_id,
+        { extractor, config, leaseMs, owner },
+      );
+      if (res && typeof res.cursor === 'number' && store.db) {
+        const trailing = store.db.prepare(
+          `SELECT 1 FROM sources
+           WHERE project_id = ? AND harness = 'antigravity' AND conversation_id = ? AND range_end > ?
+           LIMIT 1`,
+        ).get(job.project_id, job.conversation_id, res.cursor);
+        if (trailing) {
+          store.db.prepare(
+            `UPDATE progress SET state = 'pending', updated_at = ? WHERE job_key = ? AND state = 'done'`,
+          ).run(Date.now(), job.job_key);
+        }
+      }
+      results.push({ job_key: job.job_key, status: 'ok', result: res });
+    } catch {
+      // runWorker already persisted sanitized failure state; never crash or pollute MCP stdout.
+      const code = store.db ? (store.job(job.job_key)?.last_error || 'extraction_failed') : 'extraction_failed';
+      process.stderr.write(`[local-memory] extract failed (${job.job_key}): ${code}\n`);
+      results.push({ job_key: job.job_key, status: 'failed', error: code });
+    }
+  }
+  return results;
 }
 
 function projSafe(project) {
@@ -605,9 +747,34 @@ function handleMcpToolCall(store, name, args) {
   }
 }
 
-function serveMcp(dataDir = resolveDataDir()) {
+function serveMcp(dataDir = resolveDataDir(), { pollIntervalMs = 3000, initialDelayMs = 500 } = {}) {
   const store = new MemoryStore(defaultDbPath(dataDir));
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const workerOwner = `mcp-${process.pid}-${crypto.randomUUID().slice(0, 6)}`;
+  let stopped = false;
+  let draining = false;
+  let pollTimer = null;
+
+  const scheduleDrain = delayMs => {
+    if (stopped || pollIntervalMs <= 0) return;
+    pollTimer = setTimeout(async () => {
+      pollTimer = null;
+      if (stopped) return;
+      if (!draining) {
+        draining = true;
+        try {
+          await drainPendingJobs(store, { owner: workerOwner });
+        } catch {
+          // Swallow transient shutdown or SQLite errors to keep stdio MCP server healthy.
+        } finally {
+          draining = false;
+        }
+      }
+      scheduleDrain(pollIntervalMs);
+    }, delayMs);
+    if (typeof pollTimer.unref === 'function') pollTimer.unref();
+  };
+  scheduleDrain(Math.max(0, Number(initialDelayMs) || 0));
 
   const send = obj => {
     process.stdout.write(`${JSON.stringify(obj)}\n`);
@@ -667,6 +834,11 @@ function serveMcp(dataDir = resolveDataDir()) {
   });
 
   const shutdown = () => {
+    stopped = true;
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
     try {
       store.close();
     } catch {
@@ -868,10 +1040,7 @@ async function main() {
     }
     const store = new MemoryStore(defaultDbPath(dataDir));
     try {
-      const res = await hook(store, payload, {
-        spawnWorker: !flags['no-spawn'],
-        dataDir,
-      });
+      const res = await hook(store, payload);
       process.stdout.write(`${JSON.stringify(res.output || {})}\n`);
     } finally {
       store.close();
@@ -956,6 +1125,7 @@ module.exports = {
   scanTranscript,
   extractWithModel,
   runWorker,
+  drainPendingJobs,
   hook,
   handleMcpToolCall,
   serveMcp,
