@@ -6,6 +6,7 @@
   "type": "commonjs",
   "engines": { "node": ">=22.23.1" },
   "scripts": {
+    "setup": "node runtime.cjs setup",
     "test": "node --test memory.test.cjs",
     "check": "node --check memory.cjs && node --check archive.cjs && node --check runtime.cjs && node --check memory.test.cjs"
   }

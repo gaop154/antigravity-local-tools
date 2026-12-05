@@ -173,3 +173,109 @@ test('模型围栏 JSON、无 tools 请求、超时及结果来源验证', async
   assert.equal(JSON.parse(request.options.body).model, 'glm-5.3-flash'); assert.ok(!('tools' in JSON.parse(request.options.body)));
   await assert.rejects(extractWithModel([], [], config, async () => ({ ok: true, json: async () => ({ content: [{ type: 'text', text: 'no JSON' }] }) })), /JSON/);
 });
+
+test('setup 插件化安装、清理全局旧硬编码、删源目录后独立运行 MCP 与环境变量优先级', async t => {
+  const { dir } = fixture(t);
+  const { setupAntigravity, resolveDataDir, resolveConfigPath, resolveGeminiConfigDir } = require('./runtime.cjs');
+  const geminiDir = path.join(dir, 'gemini-config');
+  fs.mkdirSync(geminiDir, { recursive: true });
+  fs.writeFileSync(path.join(geminiDir, 'hooks.json'), JSON.stringify({
+    'other-hook': { Stop: [{ type: 'command', command: 'echo ok' }] },
+    'local-memory': { Stop: [{ type: 'command', command: 'node C:\\old\\runtime.cjs hook' }] },
+  }));
+  fs.writeFileSync(path.join(geminiDir, 'mcp_config.json'), JSON.stringify({
+    mcpServers: {
+      dbx: { command: 'dbx-mcp.exe' },
+      'local-memory': { command: 'node', args: ['C:\\old\\runtime.cjs', 'mcp'] },
+    },
+  }));
+
+  // Copy source files into a temporary source repo, install plugin, then delete source repo.
+  const tempRepo = path.join(dir, 'movable-repo');
+  fs.mkdirSync(tempRepo, { recursive: true });
+  for (const f of ['plugin.json', 'hooks.json', 'mcp_config.json', 'package.json', 'runtime.cjs', 'memory.cjs', 'archive.cjs']) {
+    fs.copyFileSync(path.join(__dirname, f), path.join(tempRepo, f));
+  }
+
+  const res = setupAntigravity({ sourceDir: tempRepo, geminiConfigDir: geminiDir });
+  assert.equal(res.pluginDir, path.join(geminiDir, 'plugins', 'local-memory'));
+  assert.equal(res.cleanedGlobalHooks, true);
+  assert.equal(res.cleanedGlobalMcp, true);
+
+  const globalHooks = JSON.parse(fs.readFileSync(path.join(geminiDir, 'hooks.json'), 'utf8'));
+  assert.deepEqual(globalHooks, { 'other-hook': { Stop: [{ type: 'command', command: 'echo ok' }] } });
+  const globalMcp = JSON.parse(fs.readFileSync(path.join(geminiDir, 'mcp_config.json'), 'utf8'));
+  assert.deepEqual(globalMcp, { mcpServers: { dbx: { command: 'dbx-mcp.exe' } } });
+
+  // Remove the source repo completely — installed plugin must keep working with zero hardcoded paths.
+  fs.rmSync(tempRepo, { recursive: true, force: true });
+  const pluginHooksText = fs.readFileSync(path.join(res.pluginDir, 'hooks.json'), 'utf8');
+  const pluginMcp = JSON.parse(fs.readFileSync(path.join(res.pluginDir, 'mcp_config.json'), 'utf8'));
+  assert.ok(!pluginHooksText.includes('movable-repo'));
+  assert.ok(!JSON.stringify(pluginMcp).includes('movable-repo'));
+
+  // Spawn installed plugin MCP from unrelated cwd using PLUGIN_ROOT (matching agy runtime contract).
+  const mcpSpec = pluginMcp.mcpServers.memory;
+  const child = spawn(mcpSpec.command, mcpSpec.args, {
+    cwd: os.tmpdir(),
+    env: { ...process.env, PLUGIN_ROOT: res.pluginDir, AGY_MEMORY_DATA_DIR: path.join(dir, 'plugin-data') },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const closeChild = () => new Promise(resolve => {
+    if (child.exitCode !== null || child.killed) return resolve();
+    child.once('exit', () => resolve());
+    try { child.stdin.end(); } catch {}
+    setTimeout(() => { if (child.exitCode === null) child.kill(); }, 300);
+  });
+  t.after(closeChild);
+  try {
+    let buf = '';
+    const waitLine = () => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(Error('Plugin MCP timeout')), 10000);
+      const onData = b => {
+        buf += b;
+        const at = buf.indexOf('\n');
+        if (at >= 0) {
+          clearTimeout(timer);
+          child.stdout.off('data', onData);
+          const line = buf.slice(0, at);
+          buf = buf.slice(at + 1);
+          resolve(JSON.parse(line));
+        }
+      };
+      child.stdout.on('data', onData);
+    });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } })}\n`);
+    const init = await waitLine();
+    assert.equal(init.result.protocolVersion, '2024-11-05');
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })}\n`);
+    const listed = await waitLine();
+    assert.equal(listed.result.tools.length, 6);
+  } finally {
+    await closeChild();
+  }
+
+  // Explicit --data override (with spaces) and broken JSON safety check.
+  const customData = path.join(dir, 'my data');
+  const resCustom = setupAntigravity({ sourceDir: __dirname, geminiConfigDir: geminiDir, dataDir: customData });
+  const customHooks = JSON.parse(fs.readFileSync(path.join(resCustom.pluginDir, 'hooks.json'), 'utf8'));
+  assert.equal(customHooks['local-memory'].SessionStart[0].command, `node ./runtime.cjs hook --data "${customData}"`);
+  const customMcp = JSON.parse(fs.readFileSync(path.join(resCustom.pluginDir, 'mcp_config.json'), 'utf8'));
+  assert.equal(customMcp.mcpServers.memory.env.AGY_MEMORY_DATA_DIR, path.resolve(customData));
+
+  const badDir = path.join(dir, 'bad-config');
+  fs.mkdirSync(badDir, { recursive: true });
+  fs.writeFileSync(path.join(badDir, 'hooks.json'), '{broken json');
+  assert.throws(() => setupAntigravity({ sourceDir: __dirname, geminiConfigDir: badDir }), /JSON/);
+  assert.equal(fs.readFileSync(path.join(badDir, 'hooks.json'), 'utf8'), '{broken json');
+
+  const fakeEnv = {
+    AGY_MEMORY_DATA_DIR: path.join(dir, 'env-data'),
+    AGY_MEMORY_CONFIG: path.join(dir, 'env-config.json'),
+    AGY_GEMINI_CONFIG_DIR: path.join(dir, 'env-gemini'),
+  };
+  assert.equal(resolveDataDir(null, fakeEnv), path.resolve(fakeEnv.AGY_MEMORY_DATA_DIR));
+  assert.equal(resolveDataDir(customData, fakeEnv), path.resolve(customData));
+  assert.equal(resolveConfigPath(null, fakeEnv), path.resolve(fakeEnv.AGY_MEMORY_CONFIG));
+  assert.equal(resolveGeminiConfigDir(null, fakeEnv), path.resolve(fakeEnv.AGY_GEMINI_CONFIG_DIR));
+});

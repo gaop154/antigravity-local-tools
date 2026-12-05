@@ -1,0 +1,5 @@
+{
+  "name": "local-memory",
+  "version": "0.1.0",
+  "description": "Local cross-session memory, read-only history archive, lifecycle hooks, and MCP server for Antigravity CLI."
+}

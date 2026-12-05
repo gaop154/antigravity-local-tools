@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "memory": {
+      "command": "node",
+      "args": [
+        "-e",
+        "require(require('node:path').join(process.env.PLUGIN_ROOT || process.cwd(), 'runtime.cjs')).serveMcp()"
+      ]
+    }
+  }
+}

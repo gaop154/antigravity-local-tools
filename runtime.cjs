@@ -11,12 +11,37 @@ const { createArchive, verifyArchive, importArchive } = require('./archive.cjs')
 
 const DEFAULT_DATA_DIR = path.join(os.homedir(), '.local', 'share', 'antigravity-local-tools');
 const DEFAULT_CONFIG_PATH = path.join(os.homedir(), '.config', 'antigravity-local-tools', 'config.json');
+const DEFAULT_GEMINI_CONFIG_DIR = path.join(os.homedir(), '.gemini', 'config');
 
-function defaultDbPath(dataDir = DEFAULT_DATA_DIR) {
+function resolveDataDir(explicitDir = null, env = process.env) {
+  if (typeof explicitDir === 'string' && explicitDir.trim()) return path.resolve(explicitDir.trim());
+  if (typeof env?.AGY_MEMORY_DATA_DIR === 'string' && env.AGY_MEMORY_DATA_DIR.trim()) {
+    return path.resolve(env.AGY_MEMORY_DATA_DIR.trim());
+  }
+  return DEFAULT_DATA_DIR;
+}
+
+function resolveConfigPath(explicitPath = null, env = process.env) {
+  if (typeof explicitPath === 'string' && explicitPath.trim()) return path.resolve(explicitPath.trim());
+  if (typeof env?.AGY_MEMORY_CONFIG === 'string' && env.AGY_MEMORY_CONFIG.trim()) {
+    return path.resolve(env.AGY_MEMORY_CONFIG.trim());
+  }
+  return DEFAULT_CONFIG_PATH;
+}
+
+function resolveGeminiConfigDir(explicitDir = null, env = process.env) {
+  if (typeof explicitDir === 'string' && explicitDir.trim()) return path.resolve(explicitDir.trim());
+  if (typeof env?.AGY_GEMINI_CONFIG_DIR === 'string' && env.AGY_GEMINI_CONFIG_DIR.trim()) {
+    return path.resolve(env.AGY_GEMINI_CONFIG_DIR.trim());
+  }
+  return DEFAULT_GEMINI_CONFIG_DIR;
+}
+
+function defaultDbPath(dataDir = resolveDataDir()) {
   return path.join(dataDir, 'memory.db');
 }
 
-function loadPrivateConfig(configPath = process.env.AGY_MEMORY_CONFIG || DEFAULT_CONFIG_PATH) {
+function loadPrivateConfig(configPath = resolveConfigPath()) {
   if (!configPath || !fs.existsSync(configPath)) {
     return {
       model: {
@@ -580,7 +605,7 @@ function handleMcpToolCall(store, name, args) {
   }
 }
 
-function serveMcp(dataDir) {
+function serveMcp(dataDir = resolveDataDir()) {
   const store = new MemoryStore(defaultDbPath(dataDir));
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 
@@ -656,6 +681,134 @@ function serveMcp(dataDir) {
 }
 
 // =============================================================================
+// Antigravity Plugin Setup (~/.gemini/config/plugins/local-memory)
+// =============================================================================
+
+const PLUGIN_NAME = 'local-memory';
+const PLUGIN_FILES = [
+  'plugin.json',
+  'hooks.json',
+  'mcp_config.json',
+  'package.json',
+  'runtime.cjs',
+  'memory.cjs',
+  'archive.cjs',
+];
+
+function formatShellPath(filePath) {
+  return /\s/.test(filePath) ? `"${filePath}"` : filePath;
+}
+
+function readJsonObjectOrEmpty(filePath) {
+  if (!fs.existsSync(filePath)) return {};
+  const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '').trim();
+  if (!raw) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`配置文件 JSON 解析失败 (${filePath}): ${err.message}`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`配置文件顶层必须是 JSON 对象: ${filePath}`);
+  }
+  return parsed;
+}
+
+function setupAntigravity({
+  sourceDir = __dirname,
+  geminiConfigDir = resolveGeminiConfigDir(),
+  dataDir = null,
+} = {}) {
+  const resolvedSourceDir = path.resolve(sourceDir);
+  const resolvedGeminiDir = path.resolve(geminiConfigDir);
+  const resolvedDataDir = typeof dataDir === 'string' && dataDir.trim() ? path.resolve(dataDir.trim()) : null;
+  const pluginDir = path.join(resolvedGeminiDir, 'plugins', PLUGIN_NAME);
+
+  // Validate existing global config files before mutating anything.
+  const globalHooksPath = path.join(resolvedGeminiDir, 'hooks.json');
+  const globalMcpPath = path.join(resolvedGeminiDir, 'mcp_config.json');
+  const hasGlobalHooks = fs.existsSync(globalHooksPath);
+  const hasGlobalMcp = fs.existsSync(globalMcpPath);
+  const globalHooks = hasGlobalHooks ? readJsonObjectOrEmpty(globalHooksPath) : null;
+  const globalMcp = hasGlobalMcp ? readJsonObjectOrEmpty(globalMcpPath) : null;
+
+  for (const name of PLUGIN_FILES) {
+    const src = path.join(resolvedSourceDir, name);
+    if (!fs.existsSync(src)) {
+      throw new Error(`插件缺少必要文件: ${src}`);
+    }
+  }
+
+  fs.mkdirSync(pluginDir, { recursive: true });
+  const sameDir = path.resolve(resolvedSourceDir).toLowerCase() === path.resolve(pluginDir).toLowerCase();
+  for (const name of PLUGIN_FILES) {
+    if (!sameDir) {
+      fs.copyFileSync(path.join(resolvedSourceDir, name), path.join(pluginDir, name));
+    }
+  }
+
+  if (resolvedDataDir) {
+    const pluginHooksPath = path.join(pluginDir, 'hooks.json');
+    const pluginHooks = readJsonObjectOrEmpty(pluginHooksPath);
+    const hookEntry = [{
+      type: 'command',
+      command: `node ./runtime.cjs hook --data ${formatShellPath(resolvedDataDir)}`,
+      timeout: 10,
+    }];
+    pluginHooks[PLUGIN_NAME] = {
+      ...(pluginHooks[PLUGIN_NAME] || {}),
+      SessionStart: hookEntry,
+      PreInvocation: hookEntry,
+      Stop: hookEntry,
+    };
+    fs.writeFileSync(pluginHooksPath, `${JSON.stringify(pluginHooks, null, 2)}\n`, 'utf8');
+
+    const pluginMcpPath = path.join(pluginDir, 'mcp_config.json');
+    const pluginMcp = readJsonObjectOrEmpty(pluginMcpPath);
+    if (pluginMcp.mcpServers?.memory) {
+      pluginMcp.mcpServers.memory = {
+        ...pluginMcp.mcpServers.memory,
+        env: {
+          ...(pluginMcp.mcpServers.memory.env || {}),
+          AGY_MEMORY_DATA_DIR: resolvedDataDir,
+        },
+      };
+      fs.writeFileSync(pluginMcpPath, `${JSON.stringify(pluginMcp, null, 2)}\n`, 'utf8');
+    }
+  }
+
+  // Remove legacy global registrations so plugin hooks/MCP do not run twice.
+  let cleanedGlobalHooks = false;
+  if (globalHooks && Object.prototype.hasOwnProperty.call(globalHooks, PLUGIN_NAME)) {
+    delete globalHooks[PLUGIN_NAME];
+    fs.writeFileSync(globalHooksPath, `${JSON.stringify(globalHooks, null, 2)}\n`, 'utf8');
+    cleanedGlobalHooks = true;
+  }
+
+  let cleanedGlobalMcp = false;
+  if (
+    globalMcp &&
+    globalMcp.mcpServers &&
+    typeof globalMcp.mcpServers === 'object' &&
+    Object.prototype.hasOwnProperty.call(globalMcp.mcpServers, PLUGIN_NAME)
+  ) {
+    delete globalMcp.mcpServers[PLUGIN_NAME];
+    fs.writeFileSync(globalMcpPath, `${JSON.stringify(globalMcp, null, 2)}\n`, 'utf8');
+    cleanedGlobalMcp = true;
+  }
+
+  return {
+    pluginName: PLUGIN_NAME,
+    sourceDir: resolvedSourceDir,
+    pluginDir,
+    installedFiles: [...PLUGIN_FILES],
+    cleanedGlobalHooks,
+    cleanedGlobalMcp,
+  };
+}
+
+// =============================================================================
 // CLI Entrypoint
 // =============================================================================
 
@@ -687,7 +840,18 @@ async function readAllStdin() {
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
   const flags = parseFlags(rest);
-  const dataDir = typeof flags.data === 'string' ? flags.data : DEFAULT_DATA_DIR;
+  const explicitDataDir = typeof flags.data === 'string' ? flags.data : null;
+  const dataDir = resolveDataDir(explicitDataDir);
+
+  if (cmd === 'setup') {
+    const res = setupAntigravity({
+      sourceDir: __dirname,
+      geminiConfigDir: resolveGeminiConfigDir(typeof flags['gemini-config'] === 'string' ? flags['gemini-config'] : null),
+      dataDir: explicitDataDir,
+    });
+    process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+    return;
+  }
 
   if (cmd === 'mcp') {
     serveMcp(dataDir);
@@ -777,7 +941,7 @@ async function main() {
     return;
   }
 
-  process.stderr.write('Usage: node runtime.cjs <mcp|hook|worker|archive|verify|import|status> [options]\n');
+  process.stderr.write('Usage: node runtime.cjs <setup|mcp|hook|worker|archive|verify|import|status> [options]\n');
   process.exitCode = 1;
 }
 
@@ -794,6 +958,11 @@ module.exports = {
   runWorker,
   hook,
   handleMcpToolCall,
+  serveMcp,
   loadPrivateConfig,
+  setupAntigravity,
+  resolveDataDir,
+  resolveConfigPath,
+  resolveGeminiConfigDir,
   MCP_TOOLS,
 };

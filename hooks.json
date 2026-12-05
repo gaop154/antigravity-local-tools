@@ -1,0 +1,25 @@
+{
+  "local-memory": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./runtime.cjs hook",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./runtime.cjs hook",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./runtime.cjs hook",
+        "timeout": 10
+      }
+    ]
+  }
+}
