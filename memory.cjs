@@ -32,6 +32,109 @@ function quoteFts(query) {
   return '"' + String(query).replace(/"/g, '""') + '"';
 }
 
+const ASCII_STOPWORDS = new Set([
+  'com', 'org', 'net', 'src', 'main', 'test', 'java', 'cjs', 'mjs', 'js', 'ts', 'tsx', 'jsx',
+  'json', 'jsonl', 'yaml', 'yml', 'xml', 'html', 'css', 'md', 'txt', 'sql', 'http', 'https',
+  'file', 'true', 'false', 'null', 'void', 'string', 'int', 'long', 'boolean', 'object',
+  'users', 'admin', 'admin1', 'idealproject', 'appdata', 'local', 'temp',
+]);
+
+const CJK_SPLIT_RE = /(?:为什么|是不是|能不能|看一下|看下|帮我|请问|可以|需要|应该|如果|因为|所以|但是|然后|以及|关于|一个|一下|现在|之前|记得|认为|没有|地方|问题|这么|那么|这里|那里|这个|那个|这些|那些|多少|怎么|什么|哪里|哪个|[的了吗呢吧把在是有和与或及这那个里上下中为对就都也还又很太更最我你他它们])/g;
+
+const GENERIC_CJK_2CHAR = new Set([
+  '修改', '优化', '排查', '检查', '处理', '使用', '支持', '新增', '删除', '查看',
+  '代码', '文件', '方法', '项目', '功能', '逻辑', '结果', '情况', '部分', '内容',
+  '几天', '运行', '时候', '方式', '东西', '已经', '还是', '或者', '直接', '目前',
+]);
+
+const TRIVIAL_PROMPT_RE = /^(?:认可|需要|不需要|确认|同意|好的|好|行|可以|继续|是的|不用|取消|算了|没问题|明白|收到|ok|okay|yes|no|y|n|[0-9]{1,2}(?:[和与,，、/\s]+[0-9]{1,2})*|提交(?:本次)?(?:修改|代码)?|归档(?:一下)?)$/i;
+
+function cleanQueryText(raw) {
+  let text = String(raw || '');
+  const reqMatch = text.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i);
+  if (reqMatch) {
+    text = reqMatch[1];
+  } else {
+    text = text
+      .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, ' ')
+      .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, ' ')
+      .replace(/<CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/gi, ' ')
+      .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, ' ')
+      .replace(/<project-memory>[\s\S]*?<\/project-memory>/gi, ' ');
+  }
+  return text.trim().replace(/\s+/g, ' ');
+}
+
+function isTrivialPrompt(cleanedText) {
+  const compact = String(cleanedText || '')
+    .trim()
+    .replace(/^[`'"“”‘’\s]+|[`'"“”‘’。！!？?，,、；;：:\s]+$/g, '')
+    .trim();
+  if (!compact) return true;
+  return TRIVIAL_PROMPT_RE.test(compact);
+}
+
+function extractQueryTerms(raw) {
+  const cleaned = cleanQueryText(raw);
+  if (!cleaned) return [];
+
+  const codeTerms = [];
+  const cjkLongTerms = [];
+  const cjkShortTerms = [];
+  const seen = new Set();
+
+  const pushUnique = (bucket, term) => {
+    const key = term.toLowerCase();
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    bucket.push(term);
+  };
+
+  // 1. Extract code identifiers, class/method names, hyphenated skill/tool names
+  const asciiMatches = cleaned.match(/[A-Za-z][A-Za-z0-9_.-]{2,}/g) || [];
+  for (const rawToken of asciiMatches) {
+    const token = rawToken.replace(/^[._-]+|[._-]+$/g, '');
+    if (token.length < 3) continue;
+    const parts = token.split(/[./\\]+/).filter(Boolean);
+    for (const part of parts) {
+      const cleanPart = part.replace(/:\d+$/, '');
+      if (cleanPart.length < 3 || ASCII_STOPWORDS.has(cleanPart.toLowerCase())) continue;
+      pushUnique(codeTerms, cleanPart);
+      // Split long camelCase identifiers (e.g. ReferralIdentityWebService -> ReferralIdentity)
+      if (cleanPart.length >= 12 && /[a-z][A-Z]/.test(cleanPart)) {
+        const words = cleanPart.split(/(?<=[a-z])(?=[A-Z])/).filter(Boolean);
+        if (words.length >= 2) {
+          const prefix2 = words.slice(0, 2).join('');
+          if (prefix2.length >= 6) pushUnique(codeTerms, prefix2);
+        }
+      }
+    }
+  }
+
+  // 2. Extract meaningful Chinese phrases
+  const cjkRuns = cleaned.match(/[\u4e00-\u9fff]{2,}/g) || [];
+  for (const run of cjkRuns) {
+    const chunks = run.split(CJK_SPLIT_RE).map(s => s.trim()).filter(s => s.length >= 2);
+    for (const chunk of chunks) {
+      if (chunk.length >= 3) {
+        if (chunk.length <= 10) {
+          pushUnique(cjkLongTerms, chunk);
+        }
+        if (chunk.length > 5) {
+          pushUnique(cjkLongTerms, chunk.slice(0, 4));
+          pushUnique(cjkLongTerms, chunk.slice(-4));
+        }
+      } else if (chunk.length === 2 && !GENERIC_CJK_2CHAR.has(chunk)) {
+        pushUnique(cjkShortTerms, chunk);
+      }
+    }
+  }
+
+  codeTerms.sort((a, b) => b.length - a.length);
+  cjkLongTerms.sort((a, b) => b.length - a.length);
+  return [...codeTerms.slice(0, 8), ...cjkLongTerms.slice(0, 8), ...cjkShortTerms.slice(0, 6)];
+}
+
 function hydrateSource(row) {
   if (!row) return null;
   return {
@@ -177,7 +280,20 @@ class MemoryStore {
         INSERT INTO memories_fts(memories_fts, rowid, content, category) VALUES ('delete', old.id, old.content, old.category);
         INSERT INTO memories_fts(rowid, content, category) VALUES (new.id, new.content, new.category);
       END;
+
+      CREATE TABLE IF NOT EXISTS stats (
+        project_id TEXT NOT NULL,
+        metric TEXT NOT NULL,
+        value INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (project_id, metric)
+      );
     `);
+
+    const progressCols = this.db.prepare('PRAGMA table_info(progress)').all();
+    if (!progressCols.some(c => c.name === 'transcript_path')) {
+      this.db.exec('ALTER TABLE progress ADD COLUMN transcript_path TEXT');
+    }
   }
 
   close() {
@@ -603,6 +719,26 @@ class MemoryStore {
            ORDER BY s.created_at DESC LIMIT ?`,
         ).all(proj, q, maxRows);
       }
+
+      // Multi-term tokenized fallback when natural-language query has no exact full-phrase match
+      if (memoryRows.length === 0 && q.length > 4) {
+        const recalled = this.recall(proj, q, {
+          limit: maxRows,
+          budgetTokens: 100000,
+          include_global,
+          include_inactive,
+        });
+        if (recalled.length > 0) {
+          return {
+            project: proj,
+            query: q,
+            mode: 'keyword_tokenized',
+            embedding_status: 'degraded_keyword_only',
+            memories: recalled,
+            sources: sourceRows.map(hydrateSource),
+          };
+        }
+      }
     }
 
     return {
@@ -613,6 +749,161 @@ class MemoryStore {
       memories: memoryRows.map(hydrateMemory),
       sources: sourceRows.map(hydrateSource),
     };
+  }
+
+  /**
+   * Relevance-scored per-turn memory recall.
+   * Strips prompt wrappers, skips trivial confirmation turns, searches by tokenized
+   * identifiers & domain phrases (FTS5 BM25 + 2-char CJK terms), and returns [] when
+   * no memory meets the relevance threshold (never dumps unrelated newest memories).
+   */
+  recall(project, rawQuery, {
+    limit = 6,
+    budgetTokens = 1200,
+    include_global = true,
+    include_inactive = false,
+  } = {}) {
+    const proj = this._requireProject(project);
+    const cleaned = cleanQueryText(rawQuery);
+    if (!cleaned || isTrivialPrompt(cleaned)) {
+      return [];
+    }
+
+    const statusClause = include_inactive ? '' : "AND m.status = 'active'";
+    const projClause = include_global && proj !== 'global'
+      ? "(m.project_id = ? OR m.project_id = 'global')"
+      : 'm.project_id = ?';
+
+    const candidates = new Map();
+    const registerCandidate = (row, ftsRank = 999) => {
+      const existing = candidates.get(row.id);
+      if (!existing) {
+        candidates.set(row.id, { row, ftsRank });
+      } else if (ftsRank < existing.ftsRank) {
+        existing.ftsRank = ftsRank;
+      }
+    };
+
+    // 1. Direct short phrase check when cleaned query itself is compact
+    if (cleaned.length >= 3 && cleaned.length <= 32) {
+      try {
+        const exactRows = this.db.prepare(
+          `SELECT m.* FROM memories_fts f
+           JOIN memories m ON m.id = f.rowid
+           WHERE memories_fts MATCH ? AND ${projClause} ${statusClause}
+           ORDER BY bm25(memories_fts), m.updated_at DESC
+           LIMIT 12`,
+        ).all(quoteFts(cleaned), proj);
+        exactRows.forEach((r, idx) => registerCandidate(r, idx));
+      } catch {
+        // ignore FTS syntax edge cases
+      }
+    }
+
+    // 2. Tokenized FTS5 OR search (terms >= 3 chars) + 2-char CJK domain term lookup
+    const terms = extractQueryTerms(cleaned);
+    const terms3 = terms.filter(t => t.length >= 3);
+    const terms2 = terms.filter(t => t.length === 2);
+
+    if (terms3.length > 0) {
+      const ftsExpr = terms3.map(quoteFts).join(' OR ');
+      try {
+        const ftsRows = this.db.prepare(
+          `SELECT m.* FROM memories_fts f
+           JOIN memories m ON m.id = f.rowid
+           WHERE memories_fts MATCH ? AND ${projClause} ${statusClause}
+           ORDER BY bm25(memories_fts), m.updated_at DESC
+           LIMIT 30`,
+        ).all(ftsExpr, proj);
+        ftsRows.forEach((r, idx) => registerCandidate(r, idx));
+      } catch {
+        // ignore FTS syntax edge cases
+      }
+    }
+
+    for (const shortTerm of terms2.slice(0, 4)) {
+      const subRows = this.db.prepare(
+        `SELECT m.* FROM memories m
+         WHERE ${projClause} ${statusClause}
+           AND instr(lower(m.content), lower(?)) > 0
+         ORDER BY m.updated_at DESC
+         LIMIT 12`,
+      ).all(proj, shortTerm);
+      subRows.forEach((r, idx) => registerCandidate(r, 50 + idx));
+    }
+
+    // Short 2-char direct query (e.g. "中文")
+    if (candidates.size === 0 && cleaned.length <= 4) {
+      const directShort = this.db.prepare(
+        `SELECT m.* FROM memories m
+         WHERE ${projClause} ${statusClause}
+           AND instr(lower(m.content), lower(?)) > 0
+         ORDER BY m.updated_at DESC
+         LIMIT 10`,
+      ).all(proj, cleaned);
+      directShort.forEach((r, idx) => registerCandidate(r, idx));
+    }
+
+    if (candidates.size === 0) {
+      return [];
+    }
+
+    const cleanedLower = cleaned.toLowerCase();
+    const minScore = cleaned.length <= 4 && terms3.length === 0 ? 1 : 2;
+    const scored = [];
+
+    for (const { row, ftsRank } of candidates.values()) {
+      const hay = `${row.category || ''} ${row.content || ''}`.toLowerCase();
+      let score = 0;
+      if (cleaned.length >= 2 && hay.includes(cleanedLower)) {
+        score += 4;
+      }
+      for (const term of terms) {
+        if (!hay.includes(term.toLowerCase())) continue;
+        if (/[A-Za-z]/.test(term) && term.length >= 4) {
+          score += 3;
+        } else if (term.length >= 3) {
+          score += 2;
+        } else {
+          score += 1;
+        }
+      }
+      if (score >= minScore) {
+        scored.push({ row, score, ftsRank });
+      }
+    }
+
+    scored.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      if (a.ftsRank !== b.ftsRank) return a.ftsRank - b.ftsRank;
+      return (b.row.updated_at || 0) - (a.row.updated_at || 0);
+    });
+
+    const maxItems = Math.max(1, Math.min(Number(limit) || 6, 20));
+    const picked = [];
+    let usedTokens = 0;
+    for (const item of scored) {
+      if (picked.length >= maxItems) break;
+      const m = hydrateMemory(item.row);
+      const est = Math.ceil(m.content.length / 2) + 12;
+      if (picked.length > 0 && usedTokens + est > budgetTokens) break;
+      picked.push(m);
+      usedTokens += est;
+    }
+    return picked;
+  }
+
+  bumpStat(project, metric, delta = 1, now = Date.now()) {
+    const proj = project ? String(project).trim() : 'global';
+    const inc = Number(delta) || 0;
+    if (!metric || inc === 0) return;
+    this.db.prepare(
+      `INSERT INTO stats (project_id, metric, value, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(project_id, metric) DO UPDATE SET
+         value = stats.value + excluded.value,
+         updated_at = excluded.updated_at`,
+    ).run(proj, String(metric), inc, now);
   }
 
   listActiveMemories(project, { budgetTokens = 4000, includeGlobal = true } = {}) {
@@ -638,20 +929,46 @@ class MemoryStore {
     return picked;
   }
 
-  enqueue({ job_key, kind = 'extract', project_id, conversation_id, input_hash = '', now = Date.now() }) {
+  enqueue({
+    job_key,
+    kind = 'extract',
+    project_id,
+    conversation_id,
+    input_hash = '',
+    transcript_path = null,
+    retryFailedAfterMs = 300000,
+    now = Date.now(),
+  }) {
     const proj = this._requireProject(project_id);
+    const tpath = typeof transcript_path === 'string' && transcript_path.trim() ? transcript_path.trim() : null;
     const existing = this.db.prepare('SELECT * FROM progress WHERE job_key = ?').get(job_key);
     if (!existing) {
       this.db.prepare(
         `INSERT INTO progress (
           job_key, kind, project_id, conversation_id, cursor,
-          input_hash, state, lease_owner, lease_until, attempts, last_error, updated_at
-        ) VALUES (?, ?, ?, ?, 0, ?, 'pending', NULL, NULL, 0, NULL, ?)`,
-      ).run(job_key, kind, proj, conversation_id, input_hash, now);
-    } else if (existing.input_hash !== input_hash && existing.state !== 'running') {
-      this.db.prepare(
-        `UPDATE progress SET input_hash = ?, state = 'pending', updated_at = ? WHERE job_key = ?`,
-      ).run(input_hash, now, job_key);
+          input_hash, state, lease_owner, lease_until, attempts, last_error, updated_at, transcript_path
+        ) VALUES (?, ?, ?, ?, 0, ?, 'pending', NULL, NULL, 0, NULL, ?, ?)`,
+      ).run(job_key, kind, proj, conversation_id, input_hash, now, tpath);
+    } else if (existing.state !== 'running') {
+      if (existing.input_hash !== input_hash) {
+        this.db.prepare(
+          `UPDATE progress
+           SET input_hash = ?, state = 'pending', updated_at = ?, transcript_path = COALESCE(?, transcript_path)
+           WHERE job_key = ?`,
+        ).run(input_hash, now, tpath, job_key);
+      } else if (
+        existing.state === 'failed' &&
+        retryFailedAfterMs > 0 &&
+        now - Number(existing.updated_at || 0) >= retryFailedAfterMs
+      ) {
+        this.db.prepare(
+          `UPDATE progress
+           SET state = 'pending', updated_at = ?, transcript_path = COALESCE(?, transcript_path)
+           WHERE job_key = ?`,
+        ).run(now, tpath, job_key);
+      } else if (tpath && !existing.transcript_path) {
+        this.db.prepare('UPDATE progress SET transcript_path = ? WHERE job_key = ?').run(tpath, job_key);
+      }
     }
     return this.job(job_key);
   }
@@ -684,6 +1001,17 @@ class MemoryStore {
        SET state = 'failed', lease_until = NULL, last_error = ?, updated_at = ?
        WHERE job_key = ? AND lease_owner = ?`,
     ).run(String(errorCode || 'failed'), now, lease.job_key, lease.lease_owner);
+    return this.job(lease.job_key);
+  }
+
+  deferRateLimited(lease, backoffMs = 15000, now = Date.now()) {
+    const until = now + Math.max(1000, Number(backoffMs) || 15000);
+    this.db.prepare(
+      `UPDATE progress
+       SET state = 'pending', lease_owner = NULL, lease_until = ?, last_error = 'http_429', updated_at = ?
+       WHERE job_key = ? AND lease_owner = ?`,
+    ).run(until, now, lease.job_key, lease.lease_owner);
+    this.bumpStat(lease.project_id, 'extract_rate_limited', 1, now);
     return this.job(lease.job_key);
   }
 
@@ -720,11 +1048,27 @@ class MemoryStore {
 
       this.db.prepare(
         `UPDATE progress
-         SET cursor = ?, state = 'done', lease_until = NULL, last_error = NULL, updated_at = ?
+         SET cursor = ?, state = 'done', attempts = 0, lease_until = NULL, last_error = NULL, updated_at = ?
          WHERE job_key = ? AND lease_owner = ?`,
       ).run(newCursor, now, lease.job_key, lease.lease_owner);
 
       return { cursor: newCursor, memories: written };
+    });
+  }
+
+  skipPoisonChunk(lease, newCursor, errorCode, now = Date.now()) {
+    return this._inTransaction(() => {
+      const current = this.db.prepare('SELECT * FROM progress WHERE job_key = ?').get(lease.job_key);
+      if (!current || current.lease_owner !== lease.lease_owner) {
+        return null;
+      }
+      this.db.prepare(
+        `UPDATE progress
+         SET cursor = ?, state = 'done', attempts = 0, lease_until = NULL, last_error = NULL, updated_at = ?
+         WHERE job_key = ? AND lease_owner = ?`,
+      ).run(newCursor, now, lease.job_key, lease.lease_owner);
+      this.bumpStat(current.project_id, 'extract_poison_skipped', 1, now);
+      return this.job(lease.job_key);
     });
   }
 
@@ -740,19 +1084,28 @@ class MemoryStore {
       `SELECT status, count(*) AS n FROM memories ${whereProj} GROUP BY status`,
     ).all(...args);
     const jobsByState = this.db.prepare(
-      `SELECT state, count(*) AS n FROM progress ${whereProj} GROUP BY state`,
+      `SELECT state, count(*) AS n FROM progress
+       ${project ? "WHERE project_id = ? AND kind = 'extract'" : "WHERE kind = 'extract'"}
+       GROUP BY state`,
     ).all(...args);
     const failedJobs = this.db.prepare(
       `SELECT job_key, project_id, conversation_id, cursor, attempts, last_error, updated_at
-       FROM progress ${project ? 'WHERE project_id = ? AND state = ?' : 'WHERE state = ?'}
+       FROM progress
+       ${project ? "WHERE project_id = ? AND kind = 'extract' AND state = ?" : "WHERE kind = 'extract' AND state = ?"}
        ORDER BY updated_at DESC LIMIT 20`,
     ).all(...(project ? [project, 'failed'] : ['failed']));
+    const statRows = this.db.prepare(
+      project
+        ? 'SELECT metric, value FROM stats WHERE project_id = ?'
+        : 'SELECT metric, SUM(value) AS value FROM stats GROUP BY metric',
+    ).all(...args);
 
     return {
       project: project || null,
       sources: sourceCount,
       memories: Object.fromEntries(memByStatus.map(r => [r.status, r.n])),
       progress: Object.fromEntries(jobsByState.map(r => [r.state, r.n])),
+      telemetry: Object.fromEntries(statRows.map(r => [r.metric, Number(r.value) || 0])),
       failed_jobs: failedJobs,
       embedding_status: 'degraded_keyword_only',
     };
@@ -764,4 +1117,7 @@ module.exports = {
   sha256,
   normalizeContent,
   normalizePathKey,
+  cleanQueryText,
+  isTrivialPrompt,
+  extractQueryTerms,
 };

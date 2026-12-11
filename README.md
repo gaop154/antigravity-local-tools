@@ -49,9 +49,9 @@ agy plugin validate <repo> --strict
 - 如需自定义配置目录或数据目录，可传入 `--gemini-config <目录>` / `--data <目录>`，或通过环境变量 `AGY_GEMINI_CONFIG_DIR` / `AGY_MEMORY_DATA_DIR` 指定。
 
 插件内置的三个 hook 生命周期：
-- `SessionStart`：新会话启动时，按当前仓库（支持 git worktree 归并，与 Magic Context `git:<首提交SHA>` 一致）注入预算内的有效记忆与全局用户偏好。
-- `PreInvocation`：每轮调用模型前，按最新用户消息做关键词补充召回，并按 `step_index` 去重，同一轮不重复注入。
-- `Stop`：本轮结束后，增量扫描 `transcript_full.jsonl` 已落盘的完整行并写入 SQLite 队列（毫秒级返回、不拉起独立子进程，彻底避免 Windows Terminal 弹窗）；常驻的插件 MCP 服务在进程内异步消费待提炼队列。
+- `SessionStart`：新会话启动时，单次消费并展示后台提炼异常面板提示（若有）；记忆召回统一收口在 `PreInvocation`。
+- `PreInvocation`：每轮调用模型前（只读 `transcript` 尾部 64KB），自动剥离 `<USER_REQUEST>` 等包装标签，对非简单确认类提问做标识符与中文实词分词 BM25 相关性评分召回（无相关命中时宁缺毋滥不盲塞，按 `step_index` 去重）。
+- `Stop`：本轮结束后，增量分片扫描 `transcript_full.jsonl` 已落盘的完整对话行（自动过滤 `SYSTEM`/`SYSTEM_SDK` 注入与 `GENERIC` 工具大输出，防自吞循环与上下文撑爆）并写入 SQLite 队列；常驻的插件 MCP 服务在进程内按单批封顶流式消费待提炼队列（连续格式毒丸分片自动熔断跳过）。
 
 安装后**重启 `agy` 会话**即可全局生效。
 

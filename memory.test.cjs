@@ -420,3 +420,156 @@ test('提炼错误码安全分类与面板内联告警（仅用户可见且防�
   assert.ok(noticeStep3);
   assert.match(noticeStep3.systemMessage.metadata.user_markdown, /无法连接模型服务/);
 });
+
+test('标签剥离、分词相关性召回、简单确认与无关提问零盲塞及 telemetry 统计', async t => {
+  const { dir, store } = fixture(t);
+  const { hook } = require('./runtime.cjs');
+  const project = store.resolveProject(dir);
+  const s = source(store, project, '规则沉淀原文', 'seed-1');
+  store.writeMemory({
+    project,
+    category: 'PROJECT_RULES',
+    content: 'ReferralIdentityWebService 查库后必须单点解包可空字段，遵守防重复校验规范',
+    source_ids: [s.id],
+  });
+  store.writeMemory({
+    project,
+    category: 'CONFIG_VALUES',
+    content: 'herdr-code-review 独立窗格跨模型评审配置与 BLOCKING 判定规则',
+    source_ids: [s.id],
+  });
+
+  const transcript = path.join(dir, 'recall_transcript.jsonl');
+  const mkAgyUser = (step, reqText) => JSON.stringify({
+    step_index: step,
+    source: 'USER_EXPLICIT',
+    type: 'USER_INPUT',
+    status: 'DONE',
+    content: `<USER_REQUEST>\n${reqText}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-11T12:00:00+08:00.\n</ADDITIONAL_METADATA>`,
+  }) + '\n';
+
+  // 1. Natural language prompt with <USER_REQUEST> wrapper + file path recalls only matching memory
+  fs.writeFileSync(transcript, mkAgyUser(10, 'com/xizhao/member/ReferralIdentityWebService.java:120 这里为什么多了这么多判空，之前记得有防重复校验的规范'));
+  const r1 = await hook(store, { cwd: dir, conversationId: 'conv-recall', transcriptPath: transcript, hookEventName: 'PreInvocation' });
+  assert.ok(r1.context.includes('ReferralIdentityWebService'), '应命中相关记忆');
+  assert.ok(!r1.context.includes('herdr-code-review'), '不应混入无关最新记忆');
+
+  // 2. Trivial confirmation ("认可" / "提交本次修改") skips injection completely
+  fs.appendFileSync(transcript, mkAgyUser(11, '认可'));
+  const r2 = await hook(store, { cwd: dir, conversationId: 'conv-recall', transcriptPath: transcript, hookEventName: 'PreInvocation' });
+  assert.equal(r2.context, '');
+
+  // 3. Unrelated vague prompt without matching domain terms skips injection instead of blind fallback
+  fs.appendFileSync(transcript, mkAgyUser(12, '排查一下，然后通过这几天的运行，你认为还有优化的地方吗？'));
+  const r3 = await hook(store, { cwd: dir, conversationId: 'conv-recall', transcriptPath: transcript, hookEventName: 'PreInvocation' });
+  assert.equal(r3.context, '');
+
+  // 4. Status separates extract progress from pre_invoke rows and exposes telemetry
+  const st = store.status(project);
+  assert.deepEqual(st.progress, {});
+  assert.equal(st.telemetry.pre_invoke_runs, 3);
+  assert.equal(st.telemetry.recall_hits, 1);
+  assert.equal(st.telemetry.recall_skips, 2);
+  assert.equal(st.telemetry.recall_items, 1);
+});
+
+test('过滤 SYSTEM/GENERIC 工具噪音、分块流式提炼、内嵌三反引号 JSON 解析、毒丸熔断与跨 64KB 尾部读取', async t => {
+  const { dir, store } = fixture(t);
+  const {
+    hook,
+    runWorker,
+    drainPendingJobs,
+    stripJsonFence,
+    readLatestCompleteUserRecord,
+  } = require('./runtime.cjs');
+
+  // 1. stripJsonFence safely preserves JSON whose string content contains inner ``` code blocks
+  const fencedWithInner = '```json\n{"memories":[{"content":"禁止 ```sql CHECK ``` 约束","source_ids":[1]}]}\n```';
+  assert.equal(JSON.parse(stripJsonFence(fencedWithInner)).memories[0].content, '禁止 ```sql CHECK ``` 约束');
+
+  // 2. Reverse 64KB tail reader locates user input behind >100KB of tool output
+  const transcript = path.join(dir, 'chunked_transcript.jsonl');
+  const lines = [
+    JSON.stringify({ step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>\n第一批对话输入\n</USER_REQUEST>' }),
+    JSON.stringify({ step_index: 2, source: 'SYSTEM_SDK', type: 'SYSTEM_MESSAGE', content: '<project-memory>\n不应被自吞的旧记忆\n</project-memory>' }),
+    JSON.stringify({ step_index: 3, source: 'MODEL', type: 'GENERIC', content: 'X'.repeat(90000) }),
+    JSON.stringify({ step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', content: '第一批助手结论' }),
+    JSON.stringify({ step_index: 5, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>\n第二批对话输入\n</USER_REQUEST>' }),
+    JSON.stringify({ step_index: 6, source: 'MODEL', type: 'GENERIC', content: 'Y'.repeat(80000) }),
+    JSON.stringify({ step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', content: '第二批助手结论' }),
+  ];
+  fs.writeFileSync(transcript, lines.join('\n') + '\n');
+
+  const latestUser = readLatestCompleteUserRecord(transcript, 16 * 1024);
+  assert.equal(latestUser.step_index, 5);
+
+  const project = store.resolveProject(dir);
+  const payload = { cwd: dir, conversationId: 'conv-chunk', transcriptPath: transcript };
+  await hook(store, { ...payload, hookEventName: 'Stop' });
+
+  // 3. Chunked worker: maxBatchSources=2 processes 2 dialogue rows per batch and skips SYSTEM_SDK + GENERIC
+  const batch1 = await runWorker(store, payload, project, {
+    maxBatchSources: 2,
+    extractor: async sources => {
+      assert.equal(sources.length, 2);
+      assert.ok(!sources.some(s => s.text.includes('XXXX') || s.text.includes('不应被自吞')));
+      return [{ category: 'GENERAL', content: '第一批提炼结论', source_ids: [sources[0].id] }];
+    },
+  });
+  assert.equal(batch1.processed, 2);
+  assert.equal(batch1.has_more, true);
+
+  // Drain automatically picks up remaining second batch and reaches done
+  store.db.prepare("UPDATE progress SET state = 'pending' WHERE job_key = ?").run(`extract:${project}:conv-chunk`);
+  const drained = await drainPendingJobs(store, {
+    extractor: async sources => {
+      assert.equal(sources.length, 2);
+      return [{ category: 'GENERAL', content: '第二批提炼结论', source_ids: [sources[0].id] }];
+    },
+  });
+  assert.equal(drained[0].status, 'ok');
+  assert.equal(store.job(`extract:${project}:conv-chunk`).state, 'done');
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM sources WHERE project_id = ?').get(project).n, 4);
+
+  // 4. Poison chunk circuit breaker: 4th consecutive invalid_json skips poison chunk and unblocks cursor
+  const poisonTranscript = path.join(dir, 'poison.jsonl');
+  fs.writeFileSync(
+    poisonTranscript,
+    JSON.stringify({ step_index: 1, source: 'user', type: 'message', content: '坏块' }) + '\n',
+  );
+  const poisonPayload = { cwd: dir, conversationId: 'conv-poison', transcriptPath: poisonTranscript };
+  const badExtractor = async () => {
+    const err = new Error('broken json');
+    err.safeCode = 'invalid_json';
+    throw err;
+  };
+  for (let i = 1; i <= 3; i++) {
+    await assert.rejects(runWorker(store, poisonPayload, project, { extractor: badExtractor, maxPoisonAttempts: 4 }), /invalid_json/);
+    assert.equal(store.job(`extract:${project}:conv-poison`).cursor, 0);
+  }
+  const skipped = await runWorker(store, poisonPayload, project, { extractor: badExtractor, maxPoisonAttempts: 4 });
+  assert.equal(skipped.skipped_poison, true);
+  assert.ok(skipped.cursor > 0);
+  assert.equal(store.status(project).telemetry.extract_poison_skipped, 1);
+
+  // 5. HTTP 429 rate-limit defers job with cooldown lease (keeps pending without alarming failed state)
+  const rlTranscript = path.join(dir, 'ratelimit.jsonl');
+  fs.writeFileSync(
+    rlTranscript,
+    JSON.stringify({ step_index: 1, source: 'user', type: 'message', content: '限流退避测试' }) + '\n',
+  );
+  const rlPayload = { cwd: dir, conversationId: 'conv-429', transcriptPath: rlTranscript };
+  const rlRes = await runWorker(store, rlPayload, project, {
+    rateLimitBackoffMs: 20000,
+    extractor: async () => {
+      const err = new Error('too many requests');
+      err.safeCode = 'http_429';
+      throw err;
+    },
+  });
+  assert.equal(rlRes.deferred_rate_limit, true);
+  const rlJob = store.job(`extract:${project}:conv-429`);
+  assert.equal(rlJob.state, 'pending');
+  assert.ok(rlJob.lease_until > Date.now());
+  assert.equal((await drainPendingJobs(store)).length, 0, '退避窗口内不应立即重复抢占');
+});
