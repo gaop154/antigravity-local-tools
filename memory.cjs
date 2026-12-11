@@ -14,6 +14,56 @@ function normalizeContent(text) {
   return String(text || '').trim().replace(/\s+/g, ' ');
 }
 
+/**
+ * Memory Defense: deterministic secret/credential redaction before SQLite persistence
+ * or outbound distillation requests. Preserves surrounding diagnostic context while
+ * preventing real tokens, private keys, or connection passwords from entering memory.db.
+ */
+function redactSecrets(raw) {
+  let text = String(raw ?? '');
+  if (!text) return text;
+
+  // 1. PEM private keys
+  text = text.replace(
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    '[REDACTED:private_key]',
+  );
+
+  // 2. Well-known vendor token formats
+  text = text
+    .replace(/\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b/g, '[REDACTED:api_key]')
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,})\b/g, '[REDACTED:github_token]')
+    .replace(/\bgl(?:pat|ptt|dt)-[A-Za-z0-9_-]{20,}\b/g, '[REDACTED:gitlab_token]')
+    .replace(/\bxox[bpar]-[A-Za-z0-9-]{16,}\b/g, '[REDACTED:slack_token]')
+    .replace(/\bA[KS]IA[0-9A-Z]{16}\b/g, '[REDACTED:aws_key]')
+    .replace(/\bAIza[0-9A-Za-z_-]{35}\b/g, '[REDACTED:google_api_key]')
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[REDACTED:jwt]');
+
+  // 3. HTTP Authorization Bearer headers
+  text = text.replace(
+    /\b(Authorization\s*[:=]\s*['"]?Bearer\s+)(?!\[REDACTED)[A-Za-z0-9._~+/=-]{16,}/gi,
+    '$1[REDACTED:bearer_token]',
+  );
+
+  // 4. Database / broker connection URI passwords (mysql, postgres, redis, mongodb, amqp)
+  text = text.replace(
+    /\b((?:mysql|postgres(?:ql)?|redis(?:s)?|mongodb(?:\+srv)?|amqp(?:s)?):\/\/[^:/@\s'"]+:)(?!\[REDACTED|<|\$\{)([^@\s'"]{3,})(@)/gi,
+    '$1[REDACTED:url_password]$3',
+  );
+
+  // 5. Quoted & unquoted secret/password key-value assignments (skips placeholders like <...>, ${...}, ***)
+  text = text.replace(
+    /\b((?:x-api-key|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|password|passwd)\s*[:=]\s*['"])(?!\[REDACTED|<|\$\{|YOUR_|your_|\*{3,})([^'"\s]{8,})(['"])/gi,
+    '$1[REDACTED:secret]$3',
+  );
+  text = text.replace(
+    /\b((?:x-api-key|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|password|passwd)\s*[:=]\s*)(?!['"\[<]|\$\{|YOUR_|your_|\*{3,}|true\b|false\b|null\b)([A-Za-z0-9._~+/=!@#$%^&*-]{8,})/gi,
+    '$1[REDACTED:secret]',
+  );
+
+  return text;
+}
+
 function normalizePathKey(p) {
   const resolved = path.resolve(p).replace(/\\/g, '/').replace(/\/+$/, '');
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
@@ -418,7 +468,8 @@ class MemoryStore {
     if (typeof record_key !== 'string' || !record_key.trim()) {
       throw new Error('来源必须提供稳定的 record_key');
     }
-    const body = String(text ?? '');
+    const rawBody = String(text ?? '');
+    const body = redactSecrets(rawBody);
     const contentHash = sha256(body);
 
     const existing = this.db.prepare(
@@ -428,6 +479,10 @@ class MemoryStore {
 
     if (existing) {
       if (existing.content_hash !== contentHash) {
+        if (existing.content_hash === sha256(rawBody)) {
+          this.db.prepare('UPDATE sources SET text = ?, content_hash = ? WHERE id = ?').run(body, contentHash, existing.id);
+          return hydrateSource(this.db.prepare('SELECT * FROM sources WHERE id = ?').get(existing.id));
+        }
         throw new Error(`来源 ${record_key} 内容已变更，禁止覆盖已有原文`);
       }
       return hydrateSource(existing);
@@ -499,7 +554,7 @@ class MemoryStore {
     now = Date.now(),
   }) {
     const proj = this._requireProject(project);
-    const normalized = normalizeContent(content);
+    const normalized = normalizeContent(redactSecrets(content));
     if (!normalized) {
       throw new Error('记忆内容不能为空');
     }
@@ -1117,6 +1172,7 @@ module.exports = {
   sha256,
   normalizeContent,
   normalizePathKey,
+  redactSecrets,
   cleanQueryText,
   isTrivialPrompt,
   extractQueryTerms,

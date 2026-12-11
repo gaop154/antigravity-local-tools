@@ -50,8 +50,8 @@ agy plugin validate <repo> --strict
 
 插件内置的三个 hook 生命周期：
 - `SessionStart`：新会话启动时，单次消费并展示后台提炼异常面板提示（若有）；记忆召回统一收口在 `PreInvocation`。
-- `PreInvocation`：每轮调用模型前（只读 `transcript` 尾部 64KB），自动剥离 `<USER_REQUEST>` 等包装标签，对非简单确认类提问做标识符与中文实词分词 BM25 相关性评分召回（无相关命中时宁缺毋滥不盲塞，按 `step_index` 去重）。
-- `Stop`：本轮结束后，增量分片扫描 `transcript_full.jsonl` 已落盘的完整对话行（自动过滤 `SYSTEM`/`SYSTEM_SDK` 注入与 `GENERIC` 工具大输出，防自吞循环与上下文撑爆）并写入 SQLite 队列；常驻的插件 MCP 服务在进程内按单批封顶流式消费待提炼队列（连续格式毒丸分片自动熔断跳过）。
+- `PreInvocation`：每轮调用模型前（只读 `transcript` 尾部 64KB），自动剥离 `<USER_REQUEST>` 等包装标签，对非简单确认类提问做标识符与中文实词分词 BM25 相关性评分召回（无相关命中时宁缺毋滥不盲塞，按 `step_index` 去重）；检测到 `CHECKPOINT` / `<CONTEXT_SUMMARY>` 上下文压缩后的首轮自动结合压缩摘要放宽预算做恢复补召回。
+- `Stop`：本轮结束后，增量分片扫描 `transcript_full.jsonl` 已落盘的完整对话行（自动过滤 `SYSTEM`/`SYSTEM_SDK` 注入与 `GENERIC` 工具大输出，并对落库文本执行凭证/密钥正则脱敏 `Memory Defense`）写入 SQLite 队列；常驻的插件 MCP 服务按 `[USER_AUTHORITATIVE]` / `[ASSISTANT_CLAIM]` 说话人证据门禁单批封顶流式提炼（连续格式毒丸自动熔断跳过，`HTTP 429` 自动冷却退避）。
 
 安装后**重启 `agy` 会话**即可全局生效。
 

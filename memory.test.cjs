@@ -573,3 +573,181 @@ test('过滤 SYSTEM/GENERIC 工具噪音、分块流式提炼、内嵌三反引�
   assert.ok(rlJob.lease_until > Date.now());
   assert.equal((await drainPendingJobs(store)).length, 0, '退避窗口内不应立即重复抢占');
 });
+
+test('Memory Defense 写入侧凭证正则脱敏、占位符免误伤与说话人角色权威标注', async t => {
+  const { store } = fixture(t);
+  const { redactSecrets, sha256 } = require('./memory.cjs');
+  const { extractWithModel } = require('./runtime.cjs');
+
+  const rawSecretText = [
+    '排障记录：OpenAI key=sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz123456',
+    'GitLab glpat-xYz1234567890AbCdEfGh 与 GitHub ghp_1234567890abcdefghijklmnopqrstuv',
+    '连接串 redis://default:RealR3disP@ss!@127.0.0.1:6379/0 与模板 redis://user:${REDIS_PWD}@host',
+    'Header Authorization: Bearer secretBearerTokenValue987654321',
+    '配置 password="MyHardcodedPassword99" 但占位 password="<your-password>" 保留',
+    '类名 ReferralIdentityWebService 与提交 bbc8d94a2b45c5766d73f64afe1f69952519e1e1 正常保留',
+  ].join('\n');
+
+  const redacted = redactSecrets(rawSecretText);
+  assert.ok(!redacted.includes('AbCdEfGhIjKlMnOpQrStUvWxYz123456'));
+  assert.ok(!redacted.includes('glpat-xYz'));
+  assert.ok(!redacted.includes('ghp_123456'));
+  assert.ok(!redacted.includes('RealR3disP@ss!'));
+  assert.ok(!redacted.includes('secretBearerTokenValue987654321'));
+  assert.ok(!redacted.includes('MyHardcodedPassword99'));
+  assert.ok(redacted.includes('[REDACTED:api_key]'));
+  assert.ok(redacted.includes('[REDACTED:gitlab_token]'));
+  assert.ok(redacted.includes('[REDACTED:github_token]'));
+  assert.ok(redacted.includes('[REDACTED:url_password]'));
+  assert.ok(redacted.includes('[REDACTED:bearer_token]'));
+  assert.ok(redacted.includes('[REDACTED:secret]'));
+  // Placeholders, class names, and git SHAs must never be false-positived
+  assert.ok(redacted.includes('${REDIS_PWD}'));
+  assert.ok(redacted.includes('<your-password>'));
+  assert.ok(redacted.includes('ReferralIdentityWebService'));
+  assert.ok(redacted.includes('bbc8d94a2b45c5766d73f64afe1f69952519e1e1'));
+
+  // addSource & writeMemory persist only redacted text
+  const sUser = store.addSource({
+    project_id: 'project-sec',
+    harness: 'antigravity',
+    conversation_id: 'conv-sec',
+    record_key: 'step:1',
+    kind: 'USER_EXPLICIT',
+    text: '请用 token glpat-xYz1234567890AbCdEfGh 调接口',
+  });
+  assert.ok(!sUser.text.includes('glpat-xYz'));
+  assert.ok(sUser.text.includes('[REDACTED:gitlab_token]'));
+
+  // Legacy unredacted row in DB upgrades cleanly on re-scan without throwing content-changed error
+  const rawLegacy = '旧未脱敏 sk-ant-1234567890abcdefghijklmnop';
+  store.db.prepare(
+    `INSERT INTO sources (project_id, harness, conversation_id, record_key, part_no, kind, text, content_hash, metadata_json, created_at)
+     VALUES (?, 'antigravity', 'conv-sec', 'step:legacy', 0, 'USER_EXPLICIT', ?, ?, '{}', ?)`,
+  ).run('project-sec', rawLegacy, sha256(rawLegacy), Date.now());
+  const upgraded = store.addSource({
+    project_id: 'project-sec',
+    harness: 'antigravity',
+    conversation_id: 'conv-sec',
+    record_key: 'step:legacy',
+    kind: 'USER_EXPLICIT',
+    text: rawLegacy,
+  });
+  assert.ok(upgraded.text.includes('[REDACTED:api_key]'));
+
+  const mem = store.writeMemory({
+    project: 'project-sec',
+    content: '连接地址 password=SuperSecretDbPass2026',
+    source_ids: [sUser.id],
+  });
+  assert.ok(!mem.content.includes('SuperSecretDbPass2026'));
+  assert.ok(mem.content.includes('[REDACTED:secret]'));
+
+  // Speaker attribution in extractWithModel prompt
+  const sAssistant = store.addSource({
+    project_id: 'project-sec',
+    harness: 'antigravity',
+    conversation_id: 'conv-sec',
+    record_key: 'step:2',
+    kind: 'MODEL',
+    metadata: { source: 'MODEL', type: 'PLANNER_RESPONSE' },
+    text: '我猜测已修复完成',
+  });
+  let capturedBody = null;
+  await extractWithModel(
+    [sUser, sAssistant],
+    [],
+    { model: { url: 'http://127.0.0.1:9999/v1/messages', id: 'glm-5.3-flash' } },
+    async (_url, opts) => {
+      capturedBody = JSON.parse(opts.body);
+      return { ok: true, json: async () => ({ content: [{ type: 'text', text: '{"memories":[]}' }] }) };
+    },
+  );
+  const promptText = capturedBody.messages[0].content;
+  assert.ok(promptText.includes(`[source_id=${sUser.id}][USER_AUTHORITATIVE]`));
+  assert.ok(promptText.includes(`[source_id=${sAssistant.id}][ASSISTANT_CLAIM]`));
+  assert.ok(capturedBody.system.includes('USER_AUTHORITATIVE') && capturedBody.system.includes('ASSISTANT_CLAIM'));
+});
+
+test('CHECKPOINT 上下文压缩感知：中途自动压缩与压缩后简短指令均触发扩容补召回', async t => {
+  const { dir, store } = fixture(t);
+  const { hook } = require('./runtime.cjs');
+  const project = store.resolveProject(dir);
+  const s = source(store, project, '任务种子原文', 'seed-cp');
+  store.writeMemory({
+    project,
+    category: 'ARCHITECTURE',
+    content: 'LocalMessageRetryJob 采用主键游标 do-while 分批拉取并设 MAX_ROUNDS=50 兜底',
+    source_ids: [s.id],
+  });
+
+  const transcript = path.join(dir, 'compact_transcript.jsonl');
+  const payload = { cwd: dir, conversationId: 'conv-compact', transcriptPath: transcript, hookEventName: 'PreInvocation' };
+
+  // Turn 1: initial unrelated prompt sets pre_invoke cursor to step 1
+  fs.writeFileSync(
+    transcript,
+    JSON.stringify({ step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>\n你好\n</USER_REQUEST>' }) + '\n',
+  );
+  await hook(store, payload);
+
+  // Mid-turn CHECKPOINT at step 50 (no new user message yet!) triggers post-compaction recovery recall
+  fs.appendFileSync(
+    transcript,
+    JSON.stringify({
+      step_index: 50,
+      source: 'SYSTEM',
+      type: 'CHECKPOINT',
+      content: '# Resuming from a compaction\n\nYou have lost access to the full conversation history, progress summary below:\n\nRefactoring LocalMessageRetryJob cursor pagination and MAX_ROUNDS.',
+    }) + '\n',
+  );
+  const midRecover = await hook(store, payload);
+  assert.ok(midRecover.context.includes('post-compaction recovery'));
+  assert.ok(midRecover.context.includes('LocalMessageRetryJob'));
+  // Subsequent tool call at same step 50 is deduplicated
+  assert.equal((await hook(store, payload)).context, '');
+
+  // Between-turn CHECKPOINT at step 60 + trivial user prompt "继续" at step 61 still recalls via checkpoint summary!
+  fs.appendFileSync(
+    transcript,
+    [
+      JSON.stringify({
+        step_index: 60,
+        source: 'SYSTEM',
+        type: 'CHECKPOINT',
+        content: '# Resuming from a compaction\n\nprogress summary below:\n\nVerifying LocalMessageRetryJob MAX_ROUNDS tests.',
+      }),
+      JSON.stringify({
+        step_index: 61,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: '<USER_REQUEST>\n继续\n</USER_REQUEST>',
+      }),
+    ].join('\n') + '\n',
+  );
+  const afterCompactContinue = await hook(store, payload);
+  assert.ok(afterCompactContinue.context.includes('post-compaction recovery'));
+  assert.ok(afterCompactContinue.context.includes('MAX_ROUNDS'));
+  assert.equal(store.status(project).telemetry.compaction_recalls, 2);
+
+  // Tool output or assistant reply mentioning literal "<CONTEXT_SUMMARY>" must NEVER false-trigger compaction recall
+  fs.appendFileSync(
+    transcript,
+    [
+      JSON.stringify({
+        step_index: 62,
+        source: 'MODEL',
+        type: 'GENERIC',
+        content: 'File snippet containing <CONTEXT_SUMMARY> LocalMessageRetryJob </CONTEXT_SUMMARY>',
+      }),
+      JSON.stringify({
+        step_index: 63,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        content: '代码中提到了 <CONTEXT_SUMMARY> 标签处理',
+      }),
+    ].join('\n') + '\n',
+  );
+  assert.equal((await hook(store, payload)).context, '');
+  assert.equal(store.status(project).telemetry.compaction_recalls, 2);
+});
