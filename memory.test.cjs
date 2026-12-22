@@ -751,3 +751,151 @@ test('CHECKPOINT 上下文压缩感知：中途自动压缩与压缩后简短指
   assert.equal((await hook(store, payload)).context, '');
   assert.equal(store.status(project).telemetry.compaction_recalls, 2);
 });
+
+test('历史 failed 作业冷却自动重试、毒丸自愈、硬错误不空转及跨会话全局告警去重', async t => {
+  const { dir, store } = fixture(t);
+  const { hook, runWorker, drainPendingJobs } = require('./runtime.cjs');
+  const project = store.resolveProject(dir);
+  const mkLine = (i, text) => JSON.stringify({ step_index: i, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: text }) + '\n';
+
+  // 1. Transient/invalid_json failure on an ended session auto-retries after cooldown and recovers to done
+  const recoverTranscript = path.join(dir, 'recover.jsonl');
+  fs.writeFileSync(recoverTranscript, mkLine(1, '恢复测试：本地服务偶发返回非法 JSON'));
+  const recoverPayload = { cwd: dir, conversationId: 'conv-recover', transcriptPath: recoverTranscript };
+  await assert.rejects(
+    runWorker(store, recoverPayload, project, {
+      extractor: async () => {
+        const err = new Error('broken json');
+        err.safeCode = 'invalid_json';
+        throw err;
+      },
+    }),
+    /invalid_json/,
+  );
+  const recoverJobKey = `extract:${project}:conv-recover`;
+  const failedRow = store.job(recoverJobKey);
+  assert.equal(failedRow.state, 'failed');
+  assert.equal(failedRow.attempts, 1);
+
+  // Within cooldown window, drainPendingJobs must not hammer the failed job
+  const tooEarly = await drainPendingJobs(store, {
+    retryFailedAfterMs: 60000,
+    now: failedRow.updated_at + 10000,
+    extractor: async sources => [{ category: 'GENERAL', content: '不应提前触发', source_ids: [sources[0].id] }],
+  });
+  assert.equal(tooEarly.length, 0);
+
+  // After cooldown, drainPendingJobs picks up the failed job and finishes it cleanly
+  const recovered = await drainPendingJobs(store, {
+    retryFailedAfterMs: 60000,
+    now: failedRow.updated_at + 61000,
+    extractor: async sources => [{ category: 'GENERAL', content: '冷却自动重试后提炼成功', source_ids: [sources[0].id] }],
+  });
+  assert.equal(recovered.length, 1);
+  assert.equal(recovered[0].status, 'ok');
+  assert.equal(store.job(recoverJobKey).state, 'done');
+  assert.equal(store.job(recoverJobKey).last_error, null);
+  assert.equal(store.search(project, '冷却自动重试').memories.length, 1);
+
+  // 2. Persistent poison chunk self-heals via drainPendingJobs automatic retries until 4th attempt skips it
+  const poisonTranscript = path.join(dir, 'auto_poison.jsonl');
+  fs.writeFileSync(poisonTranscript, mkLine(1, '持续坏块测试'));
+  const poisonPayload = { cwd: dir, conversationId: 'conv-auto-poison', transcriptPath: poisonTranscript };
+  const poisonExtractor = async () => {
+    const err = new Error('bad request');
+    err.safeCode = 'http_400';
+    throw err;
+  };
+  await assert.rejects(runWorker(store, poisonPayload, project, { extractor: poisonExtractor }), /http_400/);
+  const poisonJobKey = `extract:${project}:conv-auto-poison`;
+  for (let attempt = 2; attempt <= 4; attempt++) {
+    const cur = store.job(poisonJobKey);
+    const res = await drainPendingJobs(store, {
+      retryFailedAfterMs: 60000,
+      now: cur.updated_at + 61000,
+      extractor: poisonExtractor,
+    });
+    assert.equal(res.length, 1);
+    if (attempt < 4) {
+      assert.equal(res[0].status, 'failed');
+      assert.equal(store.job(poisonJobKey).attempts, attempt);
+    } else {
+      assert.equal(res[0].status, 'ok');
+      assert.equal(res[0].result.skipped_poison, true);
+      assert.equal(store.job(poisonJobKey).state, 'done');
+      assert.equal(store.job(poisonJobKey).last_error, null);
+    }
+  }
+
+  // 3. Non-retryable error (http_404) is NOT auto-retried by drainPendingJobs, and failure notice deduplicates globally across new sessions/projects
+  const hardErrTranscript = path.join(dir, 'hard_err.jsonl');
+  fs.writeFileSync(hardErrTranscript, mkLine(1, '配置错误测试'));
+  const hardErrPayload = { cwd: dir, conversationId: 'conv-404', transcriptPath: hardErrTranscript };
+  await assert.rejects(
+    runWorker(store, hardErrPayload, project, {
+      extractor: async () => {
+        const err = new Error('not found');
+        err.safeCode = 'http_404';
+        throw err;
+      },
+    }),
+    /http_404/,
+  );
+  const hardRow = store.job(`extract:${project}:conv-404`);
+  const noRetry = await drainPendingJobs(store, {
+    retryFailedAfterMs: 60000,
+    now: hardRow.updated_at + 120000,
+    extractor: async () => { throw new Error('should not be called'); },
+  });
+  assert.equal(noRetry.length, 0);
+
+  // First session sees the notice once
+  const otherDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-memory-other-'));
+  t.after(() => fs.rmSync(otherDir, { recursive: true, force: true }));
+  const notice1 = await hook(store, { cwd: dir, conversationId: 'conv-session-a', hookEventName: 'SessionStart' });
+  assert.match(notice1.notice, /HTTP_404/);
+
+  // Brand-new session in another project must NOT re-spam the same stale failure
+  const notice2 = await hook(store, { cwd: otherDir, conversationId: 'conv-session-b', hookEventName: 'SessionStart' });
+  assert.equal(notice2.notice, '');
+  const notice3 = await hook(store, { cwd: otherDir, conversationId: 'conv-session-c', transcriptPath: hardErrTranscript, hookEventName: 'PreInvocation' });
+  assert.equal(notice3.notice, '');
+
+  // A genuinely newer failure timestamp surfaces once again
+  await new Promise(resolve => setTimeout(resolve, 15));
+  await assert.rejects(
+    runWorker(store, hardErrPayload, project, {
+      extractor: async () => {
+        const err = new Error('unauthorized');
+        err.safeCode = 'http_401';
+        throw err;
+      },
+    }),
+    /http_401/,
+  );
+  const notice4 = await hook(store, { cwd: otherDir, conversationId: 'conv-session-d', hookEventName: 'SessionStart' });
+  assert.match(notice4.notice, /HTTP_401/);
+
+  // 4. Empty-tail failed job converges cleanly to done instead of spinning
+  const emptyTranscript = path.join(dir, 'empty_tail.jsonl');
+  fs.writeFileSync(emptyTranscript, '');
+  const emptyJobKey = `extract:${project}:conv-empty`;
+  store.enqueue({
+    job_key: emptyJobKey,
+    kind: 'extract',
+    project_id: project,
+    conversation_id: 'conv-empty',
+    input_hash: 'old-hash',
+    transcript_path: emptyTranscript,
+    now: 1000,
+  });
+  const emptyLease = store.claim(emptyJobKey, 'test-owner', 60000, 1001);
+  store.fail(emptyLease, 'invalid_json', 1002);
+  const converged = await drainPendingJobs(store, {
+    retryFailedAfterMs: 60000,
+    now: 70000,
+    extractor: async () => { throw new Error('should not call model on empty tail'); },
+  });
+  assert.equal(converged.length, 1);
+  assert.equal(store.job(emptyJobKey).state, 'done');
+});

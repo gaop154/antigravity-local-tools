@@ -475,6 +475,14 @@ async function extractWithModel(sources, existingMemories, config, fetcher = glo
 }
 
 const POISON_ERROR_CODES = new Set(['invalid_json', 'invalid_source_ids', 'http_400']);
+const NON_RETRYABLE_ERROR_CODES = new Set([
+  'missing_config',
+  'missing_transcript',
+  'http_401',
+  'http_403',
+  'http_404',
+]);
+const DEFAULT_MAX_POISON_ATTEMPTS = 4;
 
 /**
  * Execute one bounded distillation batch:
@@ -487,13 +495,20 @@ async function runWorker(store, payload, project, {
   owner = `worker-${process.pid}-${crypto.randomUUID().slice(0, 6)}`,
   maxBatchChars = 16000,
   maxBatchSources = 20,
-  maxPoisonAttempts = 4,
+  maxPoisonAttempts = DEFAULT_MAX_POISON_ATTEMPTS,
   maxRateLimitDeferrals = 5,
   rateLimitBackoffMs = 15000,
 } = {}) {
   const proj = store._requireProject(project);
   const batch = await scanTranscript(store, payload, proj, { maxBatchChars, maxBatchSources });
   if (batch.cursor <= batch.prev_cursor && batch.sources.length === 0) {
+    const existing = store.job(batch.job_key);
+    if (existing && existing.state !== 'done') {
+      const lease = store.claim(batch.job_key, owner, leaseMs);
+      if (lease) {
+        store.commitExtraction(lease, batch.cursor, []);
+      }
+    }
     return { processed: 0, cursor: batch.cursor, has_more: false };
   }
 
@@ -711,10 +726,10 @@ function toHookOutput(context, userMarkdown = '') {
 }
 
 /**
- * Surface new extraction failures once per failure update as user-only inline
- * markdown (invisible to the model) so errors never go unnoticed or spam turns.
+ * Surface new extraction failures once globally per failure update as user-only
+ * inline markdown (invisible to the model) so stale failures never spam new sessions.
  */
-function consumeFailureNotice(store, project, convId) {
+function consumeFailureNotice(store) {
   const failed = store.db.prepare(
     `SELECT job_key, last_error, attempts, updated_at
      FROM progress
@@ -725,7 +740,7 @@ function consumeFailureNotice(store, project, convId) {
   if (failed.length === 0) return '';
 
   const latestTs = Number(failed[0].updated_at) || 0;
-  const noticeKey = `error_notice:${projSafe(project)}:${convId}`;
+  const noticeKey = 'error_notice:global';
   const prev = store.job(noticeKey);
   if (prev && Number(prev.cursor) >= latestTs) {
     return '';
@@ -734,9 +749,9 @@ function consumeFailureNotice(store, project, convId) {
   const now = Date.now();
   store.db.prepare(
     `INSERT INTO progress (job_key, kind, project_id, conversation_id, cursor, input_hash, state, updated_at)
-     VALUES (?, 'error_notice', ?, ?, ?, '', 'done', ?)
+     VALUES (?, 'error_notice', 'global', 'global', ?, '', 'done', ?)
      ON CONFLICT(job_key) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at`,
-  ).run(noticeKey, project, convId, latestTs, now);
+  ).run(noticeKey, latestTs, now);
 
   const totalFailed = store.db.prepare(
     `SELECT count(*) AS n FROM progress WHERE kind = 'extract' AND state = 'failed'`,
@@ -762,12 +777,12 @@ async function hook(store, payload, { config = null } = {}) {
 
   if (event === 'SessionStart') {
     // SessionStart only surfaces one-shot failure notices; query-relevant recall is unified in PreInvocation.
-    const notice = consumeFailureNotice(store, project, convId);
+    const notice = consumeFailureNotice(store);
     return { context: '', notice, output: toHookOutput('', notice) };
   }
 
   if (event === 'PreInvocation') {
-    const notice = consumeFailureNotice(store, project, convId);
+    const notice = consumeFailureNotice(store);
     const dedupeKey = `pre_invoke:${projSafe(project)}:${convId}`;
     const prev = store.job(dedupeKey);
     const prevCursor = prev ? Number(prev.cursor) : -1;
@@ -832,7 +847,8 @@ async function hook(store, payload, { config = null } = {}) {
 }
 
 /**
- * Drain queued extraction jobs from SQLite (pending or expired-lease running).
+ * Drain queued extraction jobs from SQLite (pending, expired-lease running,
+ * and retryable failed jobs past their cooldown window).
  * Executed inside the long-lived MCP server process so Stop hooks never spawn
  * detached child processes (avoiding Windows Terminal popups).
  */
@@ -842,18 +858,44 @@ async function drainPendingJobs(store, {
   leaseMs = 60000,
   owner = `mcp-${process.pid}-${crypto.randomUUID().slice(0, 6)}`,
   limit = 1,
+  retryFailedAfterMs = 60000,
+  maxFailedAutoRetries = DEFAULT_MAX_POISON_ATTEMPTS,
   now = Date.now(),
 } = {}) {
-  const dueJobs = store.db.prepare(
-    `SELECT * FROM progress
-     WHERE kind = 'extract'
-       AND (
-         (state = 'pending' AND (lease_until IS NULL OR lease_until <= ?))
-         OR (state = 'running' AND lease_until IS NOT NULL AND lease_until <= ?)
-       )
-     ORDER BY updated_at ASC
-     LIMIT ?`,
-  ).all(now, now, Math.max(1, Number(limit) || 1));
+  const safeLimit = Math.max(1, Number(limit) || 1);
+  const retryCooldownMs = Number(retryFailedAfterMs);
+  const maxAutoRetries = Math.max(0, Number(maxFailedAutoRetries) || 0);
+  const canRetryFailed = Number.isFinite(retryCooldownMs) && retryCooldownMs >= 0 && maxAutoRetries > 0;
+  const nonRetryable = [...NON_RETRYABLE_ERROR_CODES];
+  const nonRetryableSql = nonRetryable.map(() => '?').join(', ');
+
+  const dueJobs = canRetryFailed
+    ? store.db.prepare(
+        `SELECT * FROM progress
+         WHERE kind = 'extract'
+           AND (
+             (state = 'pending' AND (lease_until IS NULL OR lease_until <= ?))
+             OR (state = 'running' AND lease_until IS NOT NULL AND lease_until <= ?)
+             OR (
+               state = 'failed'
+               AND attempts < ?
+               AND updated_at <= ?
+               AND COALESCE(last_error, '') NOT IN (${nonRetryableSql})
+             )
+           )
+         ORDER BY CASE WHEN state = 'failed' THEN 1 ELSE 0 END ASC, updated_at ASC
+         LIMIT ?`,
+      ).all(now, now, maxAutoRetries, now - retryCooldownMs, ...nonRetryable, safeLimit)
+    : store.db.prepare(
+        `SELECT * FROM progress
+         WHERE kind = 'extract'
+           AND (
+             (state = 'pending' AND (lease_until IS NULL OR lease_until <= ?))
+             OR (state = 'running' AND lease_until IS NOT NULL AND lease_until <= ?)
+           )
+         ORDER BY updated_at ASC
+         LIMIT ?`,
+      ).all(now, now, safeLimit);
 
   const results = [];
   for (const job of dueJobs) {
